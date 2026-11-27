@@ -1,0 +1,49 @@
+# JavaScript dependencies
+node_modules/
+.pnpm-store/
+
+# Frontend builds
+dist/
+.vite/
+
+# Rust builds
+target/
+src-tauri/target/
+
+# Tauri build artifacts
+src-tauri/.tauri/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# Runtime browser profiles
+browser_profiles/
+sessions/
+
+# Application logs
+*.log
+logs/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# IDE files
+.idea/
+.vscode/
+*.swp
+
+# Docker files - explicitly requested
+/Dockerfile
+/Dockerfile.*
+
+docs/
