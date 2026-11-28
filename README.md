@@ -52,15 +52,15 @@ Agents Lab Desktop solves this by treating every AI account as a self-contained 
 - **Safe Category Deletion:** SQLite enforces `FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE RESTRICT`. Attempting to delete a category that still has agents returns `CATEGORY_IN_USE` and guides you through reassigning those agents to another category atomically in one transaction.
 - **Automatic Live Policy Sync:** Updating a category's URL or trusted authentication domains propagates cleanly to open agent browser sessions via `sync_open_sessions`.
 
-### Dual-WebView Desktop Browser Windows
-Each agent launches into a dedicated OS window (`agent-win-<id>`) composed of two stacked native WebViews:
-1. **Top Browser Chrome (`agent-chrome-<id>`):** React toolbar displaying agent identity, category badge, Back (`Alt+Left`), Forward (`Alt+Right`), Reload (`Ctrl+R`), Home button, read-only current URL/host status, loading progress bar, blocked-navigation notification banner, TLS/load error banner with Retry, and an expandable **Session Info** drawer showing the live `storage_key`, disk path, and allowed hosts. Dynamic height changes trigger `ResizeObserver` -> `browser_set_chrome_height`, repositioning the Linux `GtkFixed` layout seamlessly.
-2. **Bottom Content WebView (`agent-view-<id>`):** Dedicated WebKitGTK browser instance loading the remote AI service with zero Tauri IPC privileges. Clicking an already-open agent card focuses its existing window rather than opening a duplicate session.
+### Integrated Single-Window Multi-WebView Architecture
+Each opened agent launches inside the **single main window (`main`)** backed by Linux `GtkFixed` layout:
+1. **Top Browser Toolbar (`main` React WebView):** Renders navigation controls inside trusted React DOM—Back (`Alt+Left`), Forward (`Alt+Right`), Reload (`Ctrl+R`), agent identity pill, category badge, hostname, lock/sandbox indicator, loading progress bar, blocked-navigation warning banner, TLS/renderer-crash error overlay with Retry & Open Homepage, and an expandable **Session Info** drawer.
+2. **Right-Side Remote WebView (`agent-view-<id>`):** Dedicated WebKitGTK browser instance positioned dynamically into `.browser-host-slot` via `ResizeObserver` -> `browser_set_host_bounds`, receiving **zero Tauri IPC privileges**. Switching agents hides inactive live WebViews cleanly without reloading or losing unsaved drafts/scroll offsets; clicking **`[X]` Exit Agent** destroys only that WebView while keeping disk storage intact.
 
-### Desktop Ergonomics & Intentional Gestures
-- **3-Second Long-Press Hold-to-Manage (`useLongPressTimer`):** Preserves the deliberate safety gesture from the mobile app: holding a card for `3000 ms` opens the **Agent Management** modal with an animated hold indicator, short clicks (`< 600 ms`) launch/focus the browser, moving more than `6 px` cleanly cancels into drag-and-drop card reordering (`@dnd-kit`), and explicit right-click / manage buttons provide fast desktop access.
-- **Subset-Safe Drag-and-Drop Reordering:** Reordering cards works seamlessly both in **All Agents** and while filtered inside a single Category tab; Rust's `reorder_agents` updates only the canonical slots occupied by those subset agents inside a SQLite transaction.
-- **Global Settings & Engine Diagnostics:** Toggle **Strict Agent Sandbox** globally, customize the dashboard header icon (validated PNG/JPEG/WebP up to 5 MiB), inspect live WebKitGTK runtime version, database path, profiles root, active window count, and perform a confirmed **Clear All Browser Data** across all profiles.
+### Discord-Style Collapsible Navigation & Intent Gestures
+- **Discord-Style Nested Sidebar:** Features **All Agents** at top, expandable/collapsible Category groups showing nested agent names, truncated descriptions, live green session indicators, and **`[X]` Exit Agent** controls exclusively on open agents, plus **Manage Categories** in the sidebar footer.
+- **Collapsed Icon Rail + Hover Flyouts:** Collapsing the header sidebar toggle turns the sidebar into a compact `68px` icon rail with hover/focus floating flyouts for selecting or exiting agents without expanding.
+- **Clean Header & Gestures:** Top header preserves only sidebar collapse toggle, `"Agents Lab"` brand 3s long-press for **Settings** (`Ctrl+,`), and **Create Agent** (`Ctrl+N`). Holding any agent row for `3000 ms` (or right-clicking) opens the 4-action management menu (`Edit Agent`, `Change Category`, `Clear Browsing Data`, `Delete Agent`), while dragging via the grip handle sorts cards persistently via `@dnd-kit`.
 
 ---
 
@@ -68,17 +68,15 @@ Each agent launches into a dedicated OS window (`agent-win-<id>`) composed of tw
 
 ```mermaid
 flowchart TB
-    subgraph Windows["Tauri Multi-Window Runtime"]
-        Main["Main Dashboard Window ('main')\nReact 19 + @dnd-kit + Category/Agent UI"]
-        subgraph AgentWin["Agent Window ('agent-win-<id>')"]
-            Chrome["Top Chrome WebView ('agent-chrome-<id>')\nToolbar, Nav Controls, Sandbox Alerts, Session Info"]
-            View["Content WebView ('agent-view-<id>')\nUntrusted External AI Site (Zero IPC Access)"]
-        end
+    subgraph MainWindow["Single Main Tauri Window ('main' / GtkFixed)"]
+        MainUI["Trusted 'main' WebView\nSidebar + Flyouts + Browser Toolbar + Modals"]
+        ViewA["Child 'agent-view-A'\n(Active Visible Remote Site, Zero IPC)"]
+        ViewB["Child 'agent-view-B'\n(Inactive Live Hidden State, Zero IPC)"]
     end
 
     subgraph IPC["Trusted IPC Boundary"]
-        ACL["capabilities/default.json\nAllows 'main' & 'agent-chrome-*' only"]
-        Gate["commands::ensure_trusted_webview\nRejects calls from 'agent-view-*'"]
+        ACL["capabilities/default.json\nAllows 'main' webview ONLY"]
+        Gate["commands::ensure_trusted_webview\nRejects any caller != 'main'"]
     end
 
     subgraph RustCore["Rust Backend (agents_lab_desktop_lib)"]
@@ -94,14 +92,14 @@ flowchart TB
         Profiles["browser_profiles/\nagent_profile_<uuid>/\n(Independent WebKitGTK WebsiteDataManager)"]
     end
 
-    Main -->|invoke| ACL --> Gate --> Services
-    Chrome -->|invoke| ACL
+    MainUI -->|invoke| ACL --> Gate --> Services
     Services --> Security
     Services --> Repos --> SQLite
     Services --> Avatars
     Services --> Browser
     Browser --> Security
-    Browser --> View
+    Browser --> ViewA
+    Browser --> ViewB
     Browser --> Profiles
 ```
 
@@ -138,7 +136,7 @@ Agents Lab Desktop strictly decouples lightweight relational metadata from brows
 
 | Layer | Control | Implementation |
 |---|---|---|
-| **Two-Layer IPC Defense** | Declarative capability ACL + Rust caller check | [default.json](file:///home/shakil/Projects/agent-lab-desktop/src-tauri/capabilities/default.json) grants `core:default` and `dialog:allow-open` only to `main` and `agent-chrome-*`; [commands/mod.rs](file:///home/shakil/Projects/agent-lab-desktop/src-tauri/src/commands/mod.rs) enforces `ensure_trusted_webview`. Remote pages in `agent-view-*` have zero Tauri IPC access. |
+| **Two-Layer IPC Defense** | Declarative capability ACL + Rust caller check | [default.json](file:///home/shakil/Projects/agent-lab-desktop/src-tauri/capabilities/default.json) grants `core:default` and `dialog:allow-open` only to `main`; [commands/mod.rs](file:///home/shakil/Projects/agent-lab-desktop/src-tauri/src/commands/mod.rs) enforces `ensure_trusted_webview`. Remote pages in `agent-view-*` have zero Tauri IPC access. |
 | **Strict Agent Sandbox** | Main-frame + `on_new_window` URL containment | [navigation_policy.rs](file:///home/shakil/Projects/agent-lab-desktop/src-tauri/src/security/navigation_policy.rs) evaluates top-level & popup navigations against `domain_policy.rs` (`host == allowed \|\| host.ends_with(".{allowed}")`), blocking dangerous schemes (`file:`, `javascript:`, `ftp:`, etc.) and lookalike domains (`chatgpt.com.attacker.com`) while permitting OAuth redirects configured on the Category. |
 | **URL Normalization** | Safe category destination & auth domain parsing | [url_validator.rs](file:///home/shakil/Projects/agent-lab-desktop/src-tauri/src/security/url_validator.rs) validates with the `url` crate, upgrades missing schemes to `https://`, permits plaintext `http://` only for loopback/private local targets, and rejects embedded `user:pass@` authority credentials. |
 | **Path Containment** | Traversal & symlink protection | [paths.rs](file:///home/shakil/Projects/agent-lab-desktop/src-tauri/src/utils/paths.rs) restricts storage keys to `agent_profile_<alnum_underscore>` and runs `verify_direct_child` before clearing or removing any profile directory. |
@@ -174,7 +172,7 @@ agent-lab-desktop/
 │   ├── migrations/                   # Versioned SQLite DDL migrations (0001, 0002)
 │   ├── examples/verify_isolation.rs  # Live WebKitGTK isolation, persistence & selective-clear harness
 │   └── src/
-│       ├── lib.rs                    # App startup, tracing, SQLite init, 25 registered IPC commands
+│       ├── lib.rs                    # App startup, tracing, SQLite init, GtkFixed main window, 26 IPC commands
 │       ├── error.rs                  # Typed AppError -> SerializableError { code, message }
 │       ├── state.rs                  # Managed AppState (Database, AppPaths, Mutex<WindowRegistry>)
 │       ├── models/                   # Serde DTOs (agent, category, settings)
@@ -182,7 +180,7 @@ agent-lab-desktop/
 │       ├── services/                 # Business logic (agent, avatar, browser, category, settings)
 │       ├── security/                 # url_validator, domain_policy, navigation_policy
 │       ├── browser/                  # browser_manager, profile_manager, window_manager, browser_events
-│       ├── commands/                 # 25 Tauri commands + ensure_trusted_webview guard
+│       ├── commands/                 # 26 Tauri commands + ensure_trusted_webview guard
 │       └── utils/                    # paths containment & timestamps
 ├── package.json                      # Frontend scripts & dependencies
 ├── vite.config.ts / vitest.config.ts
@@ -260,7 +258,9 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 ```
 
-The Rust test suite includes **10 unit/integration tests** covering:
+The Rust test suite includes **12 unit/integration tests** covering:
+- Trusted webview label validation (`"main"` only, rejecting `agent-view-*` and `agent-chrome-*`)
+- Live multi-view registry tracking and fallback selection on Exit (`window_manager.rs`)
 - Domain exact/subdomain matching & lookalike attack rejection (`domain_policy.rs`)
 - Main-frame strict sandbox enforcement & OAuth/subframe handling (`navigation_policy.rs`)
 - URL normalization, HTTPS upgrading, malformed/credential/scheme rejection, and auth domain parsing (`url_validator.rs`)
@@ -278,10 +278,11 @@ cd src-tauri
 cargo run --example verify_isolation
 ```
 
-`examples/verify_isolation.rs` launches real isolated WebKitGTK contexts (`WebsiteDataManager` + `CookieManager`) for separate agent storage keys and asserts:
+`examples/verify_isolation.rs` launches real isolated WebKitGTK contexts (`WebsiteDataManager` + `CookieManager`) inside `gtk::Fixed` containers and asserts:
 - Independent HTTP cookies, `localStorage`, and `IndexedDB` state per agent.
 - Cookie/storage persistence on disk across destroyed and recreated WebKitGTK contexts.
 - Selective clearing of Agent A removes Agent A's data while preserving Agent B's data intact.
+- Same-window `GtkFixed` hide/show switching preserves DOM instances, input values, and scroll positions without reloading, and `[X]` Exit Agent destroys only one live view while preserving cookies on reopen.
 
 ### 3. Frontend Typechecking, Linting & Unit Tests
 
@@ -291,15 +292,16 @@ npm run lint
 npm run test
 ```
 
-`src/App.test.tsx` executes **9 Vitest specs** with mocked Tauri IPC bridges verifying:
-- Empty state rendering & retryable backend error handling.
-- Category filtering & empty-category states.
+`src/App.test.tsx` executes **10 Vitest specs** verifying:
+- Loading, empty state & retryable backend error handling.
+- Clean header (`Create Agent` + sidebar collapse toggle only) and Discord-style expandable categories.
+- Integrated right-pane opening, multi-agent switching preserving live sessions, Session Info + Reload, and `[X]` Exit Agent.
+- Collapsed sidebar icon rail + interactive hover flyouts.
 - Inline `+ Create Category` creation inside the Create Agent modal.
-- Gesture disambiguation (short click vs. cancelled mid-hold vs. 3-second long press vs. right-click manage).
-- Editing agents, clearing browser data, and deleting agents with confirmation.
-- Category deletion `CATEGORY_IN_USE` reassignment enforcement.
-- Strict sandbox toggle & Clear All Sessions workflow in Settings.
-- `BrowserChrome` toolbar rendering, Session Info drawer, and reload command dispatch.
+- Gesture disambiguation (short click vs. cancelled 1.5s hold vs. 3-second long press with exact 4 management actions vs. right-click manage).
+- Editing agents, clearing browsing data, and deleting agents with confirmation.
+- Category deletion `CATEGORY_IN_USE` reassignment enforcement via sidebar footer `Manage Categories`.
+- 3-second brand long-press Settings toggle, Strict Sandbox switch, & Clear All Sessions.
 
 ---
 

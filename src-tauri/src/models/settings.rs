@@ -28,6 +28,8 @@ pub struct EngineDiagnostics {
     pub engine_version: String,
     pub isolation_mechanism: String,
     pub isolation_supported: bool,
+    pub media_playback_enabled: bool,
+    pub media_status_note: Option<String>,
     pub profiles_root_dir: String,
     pub database_path: String,
     pub open_agent_count: usize,

@@ -6,12 +6,15 @@ import type {
   BrowserNavStateEvent,
   BrowserProgressEvent,
   BrowserSessionInfo,
+  WorkspaceSessionsSnapshot,
 } from '../../types';
 
 export function onOpenWindowsChanged(
-  handler: (openIds: string[]) => void,
+  handler: (snapshot: WorkspaceSessionsSnapshot) => void,
 ): Promise<UnlistenFn> {
-  return listen<string[]>('agents:open-windows-changed', (e) => handler(e.payload));
+  return listen<WorkspaceSessionsSnapshot>('agents:open-windows-changed', (e) =>
+    handler(e.payload),
+  );
 }
 
 export function onBrowserNavState(

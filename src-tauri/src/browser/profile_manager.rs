@@ -1,8 +1,41 @@
 use std::fs;
 use std::path::Path;
+use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::error::{AppError, AppResult};
 use crate::utils::paths::{safe_clear_profile_contents, AppPaths};
+
+static GST_AUTO_AUDIOSINK_OK: OnceLock<bool> = OnceLock::new();
+
+/// Checks once per process whether GStreamer's `autoaudiosink` plugin (from
+/// `gst-plugins-good`) is installed on Linux. On systems without it, WebKitGTK's
+/// internal audio sink initialization fails with a NULL GObject pointer inside
+/// `WebKitWebProcess` when sites with `<video>`/`<audio>` (such as `muse.ai`)
+/// commit media elements, crashing the renderer into a blank gray view.
+pub fn gstreamer_autoaudiosink_available() -> bool {
+    *GST_AUTO_AUDIOSINK_OK.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            match Command::new("gst-inspect-1.0").arg("autoaudiosink").output() {
+                Ok(out) => {
+                    let ok = out.status.success();
+                    if !ok {
+                        tracing::warn!(
+                            "GStreamer element 'autoaudiosink' not found; disabling WebKitGTK HTML5 media elements cleanly to prevent WebKitWebProcess crashes (install 'gst-plugins-good' to enable media)."
+                        );
+                    }
+                    ok
+                }
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    })
+}
 
 #[cfg(target_os = "linux")]
 mod linux_webkit {
@@ -11,8 +44,9 @@ mod linux_webkit {
     use std::path::Path;
 
     use webkit2gtk::{
-        gio::Cancellable, glib::TimeSpan, WebContextExt, WebViewExt, WebsiteDataManager,
-        WebsiteDataManagerExt, WebsiteDataManagerExtManual, WebsiteDataTypes,
+        gio::Cancellable, glib::TimeSpan, CookieManagerExt, CookiePersistentStorage, WebContextExt,
+        WebViewExt, WebsiteDataManager, WebsiteDataManagerExt, WebsiteDataManagerExtManual,
+        WebsiteDataTypes,
     };
 
     thread_local! {
@@ -30,6 +64,12 @@ mod linux_webkit {
         let Some(context) = wk_wv.context() else {
             return Err("WebKitWebView has no WebKitWebContext".into());
         };
+        if context.is_ephemeral() {
+            return Err(
+                "WebKitWebContext is unexpectedly ephemeral; refusing shared/volatile fallback"
+                    .into(),
+            );
+        }
         let Some(manager) = context.website_data_manager() else {
             return Err("WebKitWebContext has no WebsiteDataManager".into());
         };
@@ -47,6 +87,14 @@ mod linux_webkit {
                 expected_dir.display(),
                 actual_path.display()
             ));
+        }
+
+        if let Some(cookie_mgr) = manager.cookie_manager() {
+            let cookies_file = expected_dir.join("cookies");
+            cookie_mgr.set_persistent_storage(
+                &cookies_file.to_string_lossy(),
+                CookiePersistentStorage::Text,
+            );
         }
 
         DATA_MANAGERS.with(|map| {
@@ -147,7 +195,7 @@ pub async fn clear_profile_storage<R: tauri::Runtime>(
     Ok(())
 }
 
-/// Releases any cached WebKitGTK manager reference for a deleted agent.
+/// Releases any cached WebKitGTK manager reference for an exited or deleted agent.
 pub fn unregister_profile_manager<R: tauri::Runtime>(app: &tauri::AppHandle<R>, storage_key: &str) {
     #[cfg(target_os = "linux")]
     {

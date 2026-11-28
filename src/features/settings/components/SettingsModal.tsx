@@ -299,7 +299,15 @@ const SettingsForm: React.FC<Omit<SettingsModalProps, 'visible'>> = ({
                 {diagnostics.databasePath}
               </div>
               <div>
-                <span style={{ color: 'var(--text-muted)' }}>Open Agent Windows: </span>
+                <span style={{ color: 'var(--text-muted)' }}>Media Pipeline: </span>
+                <span style={{ color: diagnostics.mediaPlaybackEnabled ? '#4ade80' : '#fbbf24' }}>
+                  {diagnostics.mediaPlaybackEnabled
+                    ? 'HTML5 Audio/Video Active (GStreamer OK)'
+                    : diagnostics.mediaStatusNote || 'HTML5 Media Guarded'}
+                </span>
+              </div>
+              <div>
+                <span style={{ color: 'var(--text-muted)' }}>Open Live Agent WebViews: </span>
                 <span>{diagnostics.openAgentCount}</span>
               </div>
             </div>

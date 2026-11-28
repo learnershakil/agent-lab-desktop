@@ -73,6 +73,8 @@ fn start_test_http_server() -> (u16, Arc<Mutex<ServerState>>, Arc<AtomicBool>) {
                             "Set-Cookie: session_token=TOKEN_B; Path=/; Max-Age=3600; SameSite=Lax\r\n",
                             build_login_html("Account_B"),
                         )
+                    } else if path.starts_with("/workspace") {
+                        ("", build_workspace_html())
                     } else {
                         ("", build_inspect_html(cookie_hdr.as_deref().unwrap_or("")))
                     };
@@ -93,6 +95,26 @@ fn start_test_http_server() -> (u16, Arc<Mutex<ServerState>>, Arc<AtomicBool>) {
     });
 
     (port, state, stop)
+}
+
+fn build_workspace_html() -> String {
+    r#"<!doctype html>
+<html><head><title>WORKSPACE_READY</title></head>
+<body style="margin:0;padding:16px;">
+  <input id="draft" type="text" value="" />
+  <div style="height:2400px;">Tall workspace content</div>
+  <script>
+    window.__instanceNonce = Math.random().toString(36).slice(2);
+    window.readLiveState = () => {
+      document.title = 'LIVE:' + JSON.stringify({
+        draft: document.getElementById('draft').value,
+        scrollY: Math.round(window.scrollY),
+        nonce: window.__instanceNonce
+      });
+    };
+  </script>
+</body></html>"#
+        .into()
 }
 
 fn build_login_html(account: &str) -> String {
@@ -372,6 +394,130 @@ fn main() {
         win_b3.close();
     }
 
+    // 6. Verify single-window GtkFixed multi-WebView switching preserves input, scroll & DOM state
+    //    and explicit Exit Agent destroys only one live WebView while preserving persistent data.
+    {
+        let build_child = |profile_dir: &Path| -> WebView {
+            let dm = WebsiteDataManager::builder()
+                .base_cache_directory(profile_dir.to_string_lossy())
+                .base_data_directory(profile_dir.to_string_lossy())
+                .build();
+            if let Some(cm) = dm.cookie_manager() {
+                cm.set_persistent_storage(
+                    &profile_dir.join("cookies").to_string_lossy(),
+                    CookiePersistentStorage::Text,
+                );
+            }
+            let ctx = WebContext::builder().website_data_manager(&dm).build();
+            let wv = WebView::builder().web_context(&ctx).build();
+            if let Some(s) = WebViewExt::settings(&wv) {
+                s.set_enable_javascript(true);
+            }
+            wv
+        };
+
+        let host_win = gtk::Window::new(gtk::WindowType::Toplevel);
+        host_win.set_default_size(640, 480);
+        let fixed = gtk::Fixed::new();
+        host_win.add(&fixed);
+
+        // Log A into workspace first so A also has a persisted cookie
+        let wv_a = build_child(&dir_a);
+        wv_a.set_size_request(600, 440);
+        fixed.put(&wv_a, 20, 20);
+        let wv_b = build_child(&dir_b);
+        wv_b.set_size_request(600, 440);
+        fixed.put(&wv_b, 20, 20);
+
+        host_win.show_all();
+        wv_b.hide();
+
+        let _ = load_and_wait_title_prefix(&wv_a, &format!("{base_url}/login?account=A"), "DONE:");
+        let _ =
+            load_and_wait_title_prefix(&wv_a, &format!("{base_url}/workspace"), "WORKSPACE_READY");
+        wv_a.evaluate_javascript(
+            "document.getElementById('draft').value='Unsaved A'; window.scrollTo(0, 420); window.readLiveState(); 1",
+            None,
+            None,
+            None::<&Cancellable>,
+            |_| {},
+        );
+        pump_until(5, || wv_a.title().is_some_and(|t| t.starts_with("LIVE:")));
+        let before_switch_a: serde_json::Value =
+            serde_json::from_str(&wv_a.title().unwrap().as_str()["LIVE:".len()..]).unwrap();
+
+        // Hide A (never destroy/reload) and show B
+        wv_a.hide();
+        wv_b.show();
+        let _ =
+            load_and_wait_title_prefix(&wv_b, &format!("{base_url}/workspace"), "WORKSPACE_READY");
+        wv_b.evaluate_javascript(
+            "document.getElementById('draft').value='Unsaved B'; window.scrollTo(0, 180); window.readLiveState(); 1",
+            None,
+            None,
+            None::<&Cancellable>,
+            |_| {},
+        );
+        pump_until(5, || wv_b.title().is_some_and(|t| t.starts_with("LIVE:")));
+
+        // Switch back to A -> must keep exact same DOM instance, input value & scroll position
+        wv_b.hide();
+        wv_a.show();
+        wv_a.evaluate_javascript(
+            "window.readLiveState(); 1",
+            None,
+            None,
+            None::<&Cancellable>,
+            |_| {},
+        );
+        pump_until(5, || wv_a.title().is_some_and(|t| t.starts_with("LIVE:")));
+        let after_switch_a: serde_json::Value =
+            serde_json::from_str(&wv_a.title().unwrap().as_str()["LIVE:".len()..]).unwrap();
+        assert_eq!(after_switch_a["draft"], "Unsaved A");
+        assert_eq!(
+            after_switch_a["nonce"], before_switch_a["nonce"],
+            "WebView A unexpectedly reloaded!"
+        );
+        assert!(
+            after_switch_a["scrollY"].as_i64().unwrap() > 300,
+            "Scroll position lost on switch: {after_switch_a}"
+        );
+
+        // Explicit Exit Agent on A: remove & destroy wv_a while wv_b keeps running
+        fixed.remove(&wv_a);
+        drop(wv_a);
+        pump_ms(200);
+
+        wv_b.show();
+        wv_b.evaluate_javascript(
+            "window.readLiveState(); 1",
+            None,
+            None,
+            None::<&Cancellable>,
+            |_| {},
+        );
+        pump_until(5, || wv_b.title().is_some_and(|t| t.starts_with("LIVE:")));
+        let b_after_a_exit: serde_json::Value =
+            serde_json::from_str(&wv_b.title().unwrap().as_str()["LIVE:".len()..]).unwrap();
+        assert_eq!(b_after_a_exit["draft"], "Unsaved B");
+
+        // Reopen A from persisted disk directory -> cookie Account A intact!
+        let wv_a_reopened = build_child(&dir_a);
+        wv_a_reopened.set_size_request(600, 440);
+        fixed.put(&wv_a_reopened, 20, 20);
+        wv_b.hide();
+        wv_a_reopened.show();
+        let state_reopened_raw =
+            load_and_wait_title_prefix(&wv_a_reopened, &format!("{base_url}/inspect"), "STATE:");
+        let state_reopened: serde_json::Value = serde_json::from_str(&state_reopened_raw).unwrap();
+        assert!(state_reopened["serverCookie"]
+            .as_str()
+            .unwrap()
+            .contains("TOKEN_A"));
+
+        host_win.close();
+    }
+
     stop_flag.store(true, Ordering::Relaxed);
-    println!("PASS: WebKitGTK isolation verified for HTTP cookies, localStorage, IndexedDB, persistence, and selective clear.");
+    println!("PASS: WebKitGTK isolation, single-window state switching, Exit Agent, persistence, and selective clear verified.");
 }

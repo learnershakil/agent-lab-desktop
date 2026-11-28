@@ -4,21 +4,25 @@ import type {
   AgentProfile,
   AgentStorageStats,
   AppSettings,
-  BrowserSessionInfo,
   Category,
   CreateAgentInput,
   CreateCategoryInput,
   EngineDiagnostics,
+  HostBounds,
+  OpenAgentSessionPayload,
   UpdateAgentInput,
   UpdateCategoryInput,
   UpdateSettingsInput,
+  WorkspaceSessionsSnapshot,
 } from '../../types';
 
 export function formatBackendError(err: unknown): string {
   if (typeof err === 'string') return err;
   if (err && typeof err === 'object' && 'message' in err) {
     const msg = String((err as { message: unknown }).message);
-    return msg.replace(/^Validation error:\s*/i, '').replace(/^Category has assigned agents:\s*/i, '');
+    return msg
+      .replace(/^Validation error:\s*/i, '')
+      .replace(/^Category has assigned agents:\s*/i, '');
   }
   if (err instanceof Error) return err.message;
   return 'An unexpected error occurred';
@@ -86,16 +90,24 @@ export async function getEngineDiagnostics(): Promise<EngineDiagnostics> {
   return invoke<EngineDiagnostics>('get_engine_diagnostics');
 }
 
-export async function openAgentBrowser(agentId: string): Promise<BrowserSessionInfo> {
-  return invoke<BrowserSessionInfo>('open_agent_browser', { agentId });
+export async function openAgentBrowser(agentId: string): Promise<OpenAgentSessionPayload> {
+  return invoke<OpenAgentSessionPayload>('open_agent_browser', { agentId });
 }
 
-export async function listOpenAgentIds(): Promise<string[]> {
-  return invoke<string[]>('list_open_agent_ids');
+export async function exitAgentBrowser(agentId: string): Promise<WorkspaceSessionsSnapshot> {
+  return invoke<WorkspaceSessionsSnapshot>('exit_agent_browser', { agentId });
 }
 
-export async function getBrowserSessionInfo(agentId: string): Promise<BrowserSessionInfo> {
-  return invoke<BrowserSessionInfo>('get_browser_session_info', { agentId });
+export async function setActiveAgentOverview(): Promise<WorkspaceSessionsSnapshot> {
+  return invoke<WorkspaceSessionsSnapshot>('set_active_agent_overview');
+}
+
+export async function getWorkspaceSessions(): Promise<WorkspaceSessionsSnapshot> {
+  return invoke<WorkspaceSessionsSnapshot>('get_workspace_sessions');
+}
+
+export async function getBrowserSessionInfo(agentId: string): Promise<OpenAgentSessionPayload> {
+  return invoke<OpenAgentSessionPayload>('get_browser_session_info', { agentId });
 }
 
 export async function browserNavigateBack(agentId: string): Promise<void> {
@@ -118,12 +130,8 @@ export async function browserLoadDestination(agentId: string, url: string): Prom
   return invoke<void>('browser_load_destination', { agentId, url });
 }
 
-export async function browserSetChromeHeight(agentId: string, height: number): Promise<void> {
-  return invoke<void>('browser_set_chrome_height', { agentId, height });
-}
-
-export async function closeAgentBrowser(agentId: string): Promise<void> {
-  return invoke<void>('close_agent_browser', { agentId });
+export async function browserSetHostBounds(bounds: HostBounds): Promise<void> {
+  return invoke<void>('browser_set_host_bounds', { bounds });
 }
 
 export async function getAgentStorageStats(agentId: string): Promise<AgentStorageStats> {

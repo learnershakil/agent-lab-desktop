@@ -10,9 +10,12 @@ pub mod utils;
 
 use std::sync::Mutex;
 
-use tauri::Manager;
+use tauri::{
+    LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl, WindowBuilder, WindowEvent,
+};
 use tracing_subscriber::EnvFilter;
 
+use crate::browser::browser_manager;
 use crate::browser::window_manager::WindowRegistry;
 use crate::repositories::db::Database;
 use crate::state::AppState;
@@ -53,6 +56,52 @@ pub fn run() {
                 windows: Mutex::new(WindowRegistry::default()),
             });
 
+            // Single top-level desktop window using GtkFixed on Linux so child agent
+            // WebViews (`agent-view-*`) can be attached, positioned, hidden, shown,
+            // and exited inside the integrated right-side browser area.
+            let initial_w = 1280.0;
+            let initial_h = 840.0;
+            let main_window = WindowBuilder::new(app, "main")
+                .title("Agents Lab")
+                .inner_size(initial_w, initial_h)
+                .min_inner_size(940.0, 640.0)
+                .build()
+                .map_err(|e| format!("Failed to build main application window: {e}"))?;
+
+            let main_webview = WebviewBuilder::new("main", WebviewUrl::App("index.html".into()))
+                .background_color(tauri::window::Color(10, 10, 13, 255))
+                .auto_resize();
+
+            main_window
+                .add_child(
+                    main_webview,
+                    LogicalPosition::new(0.0, 0.0),
+                    LogicalSize::new(initial_w, initial_h),
+                )
+                .map_err(|e| format!("Failed to attach trusted main UI webview: {e}"))?;
+
+            let app_handle = app.handle().clone();
+            let win_clone = main_window.clone();
+            main_window.on_window_event(move |event| match event {
+                WindowEvent::Resized(physical) => {
+                    let scale = win_clone.scale_factor().unwrap_or(1.0);
+                    let logical = physical.to_logical::<f64>(scale);
+                    browser_manager::handle_main_window_resized(
+                        &app_handle,
+                        logical.width,
+                        logical.height,
+                    );
+                }
+                WindowEvent::Destroyed => {
+                    if let Ok(mut reg) = app_handle.state::<AppState>().windows.lock() {
+                        for id in reg.open_agent_ids() {
+                            reg.remove(&id);
+                        }
+                    }
+                }
+                _ => {}
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -71,15 +120,16 @@ pub fn run() {
             commands::settings_commands::clear_all_browser_data,
             commands::settings_commands::get_engine_diagnostics,
             commands::browser_commands::open_agent_browser,
-            commands::browser_commands::list_open_agent_ids,
+            commands::browser_commands::exit_agent_browser,
+            commands::browser_commands::set_active_agent_overview,
+            commands::browser_commands::get_workspace_sessions,
             commands::browser_commands::get_browser_session_info,
             commands::browser_commands::browser_navigate_back,
             commands::browser_commands::browser_navigate_forward,
             commands::browser_commands::browser_reload,
             commands::browser_commands::browser_reload_active,
             commands::browser_commands::browser_load_destination,
-            commands::browser_commands::browser_set_chrome_height,
-            commands::browser_commands::close_agent_browser,
+            commands::browser_commands::browser_set_host_bounds,
             commands::browser_commands::get_agent_storage_stats,
         ])
         .run(tauri::generate_context!())

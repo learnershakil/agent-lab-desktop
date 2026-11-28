@@ -3,18 +3,17 @@ use std::time::Duration;
 
 use tauri::{
     webview::NewWindowResponse, AppHandle, Emitter, EventTarget, LogicalPosition, LogicalSize,
-    Manager, Runtime, Webview, WebviewBuilder, WebviewUrl, WindowBuilder, WindowEvent,
+    Manager, Runtime, Webview, WebviewBuilder, WebviewUrl,
 };
 use url::Url;
 
 use crate::browser::browser_events::{
     BrowserBlockedUrlEvent, BrowserDownloadEvent, BrowserErrorEvent, BrowserNavStateEvent,
-    BrowserProgressEvent, BrowserSessionInfo,
+    BrowserProgressEvent, BrowserSessionInfo, HostBounds, OpenAgentSessionPayload,
 };
 use crate::browser::profile_manager;
 use crate::browser::window_manager::{
-    chrome_label_for, emit_open_agents_to_main, focus_existing_window, view_label_for,
-    window_label_for, AgentPolicySnapshot, OpenAgentWindow, CHROME_BASE_HEIGHT,
+    emit_open_agents_to_main, view_label_for, AgentPolicySnapshot, OpenAgentView,
 };
 use crate::error::{AppError, AppResult};
 use crate::models::agent::AgentProfile;
@@ -24,40 +23,105 @@ use crate::security::domain_policy::build_effective_allowed_hosts;
 use crate::security::navigation_policy::{evaluate_navigation, NavigationVerdict};
 use crate::state::AppState;
 
-const INITIAL_WIDTH: f64 = 1200.0;
-const INITIAL_HEIGHT: f64 = 800.0;
-const MIN_WIDTH: f64 = 760.0;
-const MIN_HEIGHT: f64 = 520.0;
-
-/// Opens an isolated browser window for `agent` using its `category` website URL,
-/// or focuses the existing window if already open.
-pub async fn open_or_focus_agent_window<R: Runtime>(
+/// Opens an agent inside the single `main` window using an isolated child WebView,
+/// or activates an existing live WebView without reloading, resetting scroll/inputs,
+/// or discarding in-memory JavaScript state.
+pub async fn open_or_select_agent_view<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     agent: AgentProfile,
     category: Category,
     settings: AppSettings,
-) -> AppResult<BrowserSessionInfo> {
-    let win_label = window_label_for(&agent.id);
-    let chrome_label = chrome_label_for(&agent.id);
+) -> AppResult<OpenAgentSessionPayload> {
     let view_label = view_label_for(&agent.id);
 
-    // If already open, focus the existing window rather than spawning a duplicate
-    // WebView against the same storage directory.
-    {
+    // Fast path: if this agent already has a live WebView, preserve it intact,
+    // hide only the previously visible remote WebView (without destroying or reloading it),
+    // and reveal & focus the existing WebView immediately.
+    let existing_match = {
         let mut reg = state
             .windows
             .lock()
-            .map_err(|_| AppError::Internal("Window registry mutex poisoned".into()))?;
+            .map_err(|_| AppError::Internal("WebView registry mutex poisoned".into()))?;
+        let prev_active_label = reg
+            .active_agent_id()
+            .filter(|id| *id != agent.id)
+            .and_then(|id| reg.get(id).map(|e| e.view_label.clone()));
+
         if let Some(existing) = reg.get(&agent.id) {
-            if focus_existing_window(app, &existing.window_label) {
+            if app.get_webview(&existing.view_label).is_some() {
                 let info = existing.session_info.clone();
+                let nav_state = existing
+                    .nav_state
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|e| e.into_inner().clone());
+                let last_error = existing
+                    .last_error
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|e| e.into_inner().clone());
+                let target_label = existing.view_label.clone();
+                let bounds = reg.host_bounds();
                 reg.set_active(Some(agent.id.clone()));
-                return Ok(info);
+                let snapshot = reg.snapshot();
+                Some((
+                    prev_active_label,
+                    target_label,
+                    bounds,
+                    info,
+                    nav_state,
+                    last_error,
+                    snapshot,
+                ))
+            } else {
+                // Clean up stale entry if WebView vanished externally
+                reg.remove(&agent.id);
+                None
             }
-            // Stale entry if window was closed externally
-            reg.remove(&agent.id);
+        } else {
+            None
         }
+    };
+
+    if let Some((prev_label, target_label, bounds, session_info, nav_state, last_error, snapshot)) =
+        existing_match
+    {
+        if let Some(prev) = prev_label.and_then(|l| app.get_webview(&l)) {
+            hide_agent_webview(&prev);
+        }
+        if let Some(target) = app.get_webview(&target_label) {
+            if last_error.is_none() {
+                apply_webview_bounds(app, &target, bounds);
+                let _ = target.set_focus();
+            } else {
+                hide_agent_webview(&target);
+            }
+        }
+        emit_open_agents_to_main(app, snapshot.clone());
+        return Ok(OpenAgentSessionPayload {
+            session_info,
+            nav_state,
+            last_error,
+            active_agent_id: snapshot.active_agent_id,
+            open_agent_ids: snapshot.open_agent_ids,
+        });
+    }
+
+    // Hide previous active WebView BEFORE creating & inserting the new one
+    let (prev_active_label, bounds) = {
+        let reg = state
+            .windows
+            .lock()
+            .map_err(|_| AppError::Internal("WebView registry mutex poisoned".into()))?;
+        let prev = reg
+            .active_agent_id()
+            .filter(|id| *id != agent.id)
+            .and_then(|id| reg.get(id).map(|e| e.view_label.clone()));
+        (prev, reg.host_bounds())
+    };
+    if let Some(prev) = prev_active_label.and_then(|l| app.get_webview(&l)) {
+        hide_agent_webview(&prev);
     }
 
     let profile_dir = state.paths.ensure_profile_dir(&agent.storage_key)?;
@@ -67,6 +131,10 @@ pub async fn open_or_focus_agent_window<R: Runtime>(
             category.name, category.homepage_url
         ))
     })?;
+
+    let main_window = app
+        .get_window("main")
+        .ok_or_else(|| AppError::Browser("Main application window 'main' is missing".into()))?;
 
     let allowed_hosts =
         build_effective_allowed_hosts(&category.homepage_url, &category.allowed_domains);
@@ -96,49 +164,31 @@ pub async fn open_or_focus_agent_window<R: Runtime>(
         homepage_url: category.homepage_url.clone(),
     }));
 
-    let window_title = format!("{} — {} | Agents Lab", agent.name, category.name);
-    let window = WindowBuilder::new(app, &win_label)
-        .title(window_title)
-        .inner_size(INITIAL_WIDTH, INITIAL_HEIGHT)
-        .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
-        .build()
-        .map_err(|e| AppError::Browser(format!("Failed to create agent window: {e}")))?;
+    let initial_nav_state = BrowserNavStateEvent {
+        agent_id: agent.id.clone(),
+        url: category.homepage_url.clone(),
+        title: category.name.clone(),
+        can_go_back: false,
+        can_go_forward: false,
+        loading: true,
+    };
+    let nav_state_lock = Arc::new(RwLock::new(initial_nav_state.clone()));
+    let last_error_lock = Arc::new(RwLock::new(None));
 
-    // 1. Trusted local Chrome toolbar WebView (receives Tauri capabilities via `agent-chrome-*`)
-    let chrome_url =
-        WebviewUrl::App(format!("index.html?view=browser-chrome&agentId={}", agent.id).into());
-    let chrome_builder = WebviewBuilder::new(&chrome_label, chrome_url)
-        .transparent(false)
-        .background_color(tauri::window::Color(20, 20, 24, 255));
-
-    let chrome_webview = window
-        .add_child(
-            chrome_builder,
-            LogicalPosition::new(0.0, 0.0),
-            LogicalSize::new(INITIAL_WIDTH, CHROME_BASE_HEIGHT),
-        )
-        .map_err(|e| {
-            let _ = window.close();
-            AppError::Browser(format!("Failed to attach trusted browser toolbar: {e}"))
-        })?;
-
-    // 2. Untrusted remote content WebView with isolated per-agent `data_directory`
-    //    configured BEFORE navigation and ZERO Tauri IPC capabilities.
     let agent_id_nav = agent.id.clone();
-    let chrome_label_nav = chrome_label.clone();
     let app_nav = app.clone();
     let policy_nav = policy.clone();
 
     let agent_id_win = agent.id.clone();
-    let chrome_label_win = chrome_label.clone();
     let app_win = app.clone();
     let view_label_win = view_label.clone();
     let policy_win = policy.clone();
 
     let agent_id_dl = agent.id.clone();
-    let chrome_label_dl = chrome_label.clone();
     let app_dl = app.clone();
 
+    // Isolated remote content WebView attached as a child of `main`.
+    // Configured with unique `data_directory` BEFORE initial navigation and ZERO Tauri capabilities.
     let view_builder = WebviewBuilder::new(&view_label, WebviewUrl::External(parsed_url))
         .data_directory(profile_dir.clone())
         .background_color(tauri::window::Color(10, 10, 13, 255))
@@ -157,7 +207,7 @@ pub async fn open_or_focus_agent_window<R: Runtime>(
                         "Blocked unapproved navigation"
                     );
                     let _ = app_nav.emit_to(
-                        EventTarget::webview(&chrome_label_nav),
+                        EventTarget::webview("main"),
                         "browser:blocked-url",
                         BrowserBlockedUrlEvent {
                             agent_id: agent_id_nav.clone(),
@@ -189,7 +239,7 @@ pub async fn open_or_focus_agent_window<R: Runtime>(
                         "Blocked popup navigation"
                     );
                     let _ = app_win.emit_to(
-                        EventTarget::webview(&chrome_label_win),
+                        EventTarget::webview("main"),
                         "browser:blocked-url",
                         BrowserBlockedUrlEvent {
                             agent_id: agent_id_win.clone(),
@@ -200,7 +250,7 @@ pub async fn open_or_focus_agent_window<R: Runtime>(
                     );
                 }
             }
-            // Never allow WebKitGTK to spawn an untracked external popup window.
+            // Keep navigation strictly confined within this agent's embedded WebView.
             NewWindowResponse::Deny
         })
         .on_download(move |_wv, event| {
@@ -217,7 +267,7 @@ pub async fn open_or_focus_agent_window<R: Runtime>(
                         *destination = dl_dir.join(&filename);
                     }
                     let _ = app_dl.emit_to(
-                        EventTarget::webview(&chrome_label_dl),
+                        EventTarget::webview("main"),
                         "browser:download",
                         BrowserDownloadEvent {
                             agent_id: agent_id_dl.clone(),
@@ -239,7 +289,7 @@ pub async fn open_or_focus_agent_window<R: Runtime>(
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| "file".into());
                     let _ = app_dl.emit_to(
-                        EventTarget::webview(&chrome_label_dl),
+                        EventTarget::webview("main"),
                         "browser:download",
                         BrowserDownloadEvent {
                             agent_id: agent_id_dl.clone(),
@@ -254,191 +304,251 @@ pub async fn open_or_focus_agent_window<R: Runtime>(
             }
         });
 
-    let content_webview = window
-        .add_child(
-            view_builder,
-            LogicalPosition::new(0.0, CHROME_BASE_HEIGHT),
-            LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT - CHROME_BASE_HEIGHT),
-        )
-        .map_err(|e| {
-            let _ = window.close();
-            AppError::Browser(format!("Failed to attach isolated browser WebView: {e}"))
-        })?;
+    let init_pos = LogicalPosition::new(bounds.x.max(0.0), bounds.y.max(0.0));
+    let init_size = LogicalSize::new(bounds.width.max(100.0), bounds.height.max(100.0));
 
-    // Verify isolation on WebKitGTK and connect native signals for progress, history, and errors.
-    let verify_result = verify_and_attach_native_signals(
+    let content_webview = main_window
+        .add_child(view_builder, init_pos, init_size)
+        .map_err(|e| AppError::Browser(format!("Failed to attach isolated agent WebView: {e}")))?;
+
+    // Verify isolation on WebKitGTK and connect progress, history, error, and crash handlers.
+    if let Err(err) = verify_and_attach_native_signals(
         app,
         &content_webview,
         &agent.id,
         &agent.storage_key,
-        &chrome_label,
         &profile_dir,
-    );
-
-    if let Err(err) = verify_result {
-        let _ = window.close();
+        nav_state_lock.clone(),
+        last_error_lock.clone(),
+    ) {
+        let _ = content_webview.close();
         return Err(err);
     }
 
-    // Register open window
-    let open_ids = {
+    apply_webview_bounds(app, &content_webview, bounds);
+    if bounds.visible && bounds.width > 1.0 && bounds.height > 1.0 {
+        let _ = content_webview.set_focus();
+    }
+
+    let snapshot = {
         let mut reg = state
             .windows
             .lock()
-            .map_err(|_| AppError::Internal("Window registry mutex poisoned".into()))?;
-        reg.insert(OpenAgentWindow {
+            .map_err(|_| AppError::Internal("WebView registry mutex poisoned".into()))?;
+        reg.insert(OpenAgentView {
             agent_id: agent.id.clone(),
-            window_label: win_label.clone(),
-            chrome_label: chrome_label.clone(),
-            view_label: view_label.clone(),
-            chrome_height: CHROME_BASE_HEIGHT,
+            view_label,
             policy,
             session_info: session_info.clone(),
+            nav_state: nav_state_lock,
+            last_error: last_error_lock,
         });
-        reg.open_agent_ids()
+        reg.snapshot()
     };
-    emit_open_agents_to_main(app, open_ids);
 
-    // Handle window resize, focus, and cleanup lifecycle
-    let app_evt = app.clone();
-    let agent_id_evt = agent.id.clone();
-    let window_evt = window.clone();
-    let chrome_evt = chrome_webview.clone();
-    let view_evt = content_webview.clone();
+    emit_open_agents_to_main(app, snapshot.clone());
 
-    window.on_window_event(move |event| match event {
-        WindowEvent::Resized(physical) => {
-            let scale = window_evt.scale_factor().unwrap_or(1.0);
-            let logical = physical.to_logical::<f64>(scale);
-            let state_ref = app_evt.state::<AppState>();
-            let chrome_h = state_ref
-                .windows
-                .lock()
-                .ok()
-                .and_then(|reg| reg.get(&agent_id_evt).map(|w| w.chrome_height))
-                .unwrap_or(CHROME_BASE_HEIGHT);
-            apply_child_layout(
-                &chrome_evt,
-                &view_evt,
-                logical.width,
-                logical.height,
-                chrome_h,
-            );
-        }
-        WindowEvent::Focused(true) => {
-            let state_ref = app_evt.state::<AppState>();
-            if let Ok(mut reg) = state_ref.windows.lock() {
-                reg.set_active(Some(agent_id_evt.clone()));
-            };
-        }
-        WindowEvent::Destroyed => {
-            let state_ref = app_evt.state::<AppState>();
-            let open_ids = {
-                if let Ok(mut reg) = state_ref.windows.lock() {
-                    reg.remove(&agent_id_evt);
-                    reg.open_agent_ids()
-                } else {
-                    Vec::new()
-                }
-            };
-            emit_open_agents_to_main(&app_evt, open_ids);
-        }
-        _ => {}
-    });
-
-    Ok(session_info)
+    Ok(OpenAgentSessionPayload {
+        session_info,
+        nav_state: initial_nav_state,
+        last_error: None,
+        active_agent_id: snapshot.active_agent_id,
+        open_agent_ids: snapshot.open_agent_ids,
+    })
 }
 
-/// Adjusts the height of the trusted chrome toolbar (for info drawer, blocked banner,
-/// or error overlay) and reflows the child WebViews synchronously.
-pub fn set_chrome_height<R: Runtime>(
+/// Switches right-side browser pane back to All Agents overview by hiding any currently
+/// visible remote agent WebView WITHOUT destroying, clearing, or reloading it.
+pub fn show_all_agents_overview<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+) -> AppResult<crate::browser::browser_events::WorkspaceSessionsSnapshot> {
+    let (prev_label, snapshot) = {
+        let mut reg = state
+            .windows
+            .lock()
+            .map_err(|_| AppError::Internal("WebView registry mutex poisoned".into()))?;
+        let prev = reg
+            .active_agent_id()
+            .and_then(|id| reg.get(id).map(|e| e.view_label.clone()));
+        reg.set_active(None);
+        (prev, reg.snapshot())
+    };
+
+    if let Some(wv) = prev_label.and_then(|l| app.get_webview(&l)) {
+        hide_agent_webview(&wv);
+    }
+    emit_open_agents_to_main(app, snapshot.clone());
+    Ok(snapshot)
+}
+
+/// Explicitly closes/destroys only `agent_id`'s live child WebView (`X` Exit button)
+/// while preserving its persistent browser directory, cookies, localStorage, and metadata.
+pub async fn exit_agent_view_and_wait<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     agent_id: &str,
-    requested_height: f64,
-) -> AppResult<()> {
-    let (win_label, chrome_label, view_label) = {
+) -> AppResult<crate::browser::browser_events::WorkspaceSessionsSnapshot> {
+    let (view_label, storage_key, next_active_label, bounds, snapshot) = {
         let mut reg = state
             .windows
             .lock()
-            .map_err(|_| AppError::Internal("Window registry mutex poisoned".into()))?;
-        let entry = reg.get_mut(agent_id).ok_or_else(|| {
-            AppError::NotFound(format!("No open browser window for '{agent_id}'"))
-        })?;
-        entry.chrome_height = requested_height.max(CHROME_BASE_HEIGHT);
+            .map_err(|_| AppError::Internal("WebView registry mutex poisoned".into()))?;
+        let removed = reg.remove(agent_id);
+        let Some(entry) = removed else {
+            return Ok(reg.snapshot());
+        };
+        let next_label = reg
+            .active_agent_id()
+            .and_then(|id| reg.get(id).map(|e| e.view_label.clone()));
         (
-            entry.window_label.clone(),
-            entry.chrome_label.clone(),
-            entry.view_label.clone(),
+            entry.view_label,
+            entry.session_info.storage_key,
+            next_label,
+            reg.host_bounds(),
+            reg.snapshot(),
         )
     };
 
-    if let (Some(win), Some(chrome), Some(view)) = (
-        app.get_window(&win_label),
-        app.get_webview(&chrome_label),
-        app.get_webview(&view_label),
-    ) {
-        let scale = win.scale_factor().unwrap_or(1.0);
-        let physical = win
-            .inner_size()
-            .map_err(|e| AppError::Browser(format!("Failed to read window size: {e}")))?;
-        let logical = physical.to_logical::<f64>(scale);
-        let clamped_h = requested_height
-            .max(CHROME_BASE_HEIGHT)
-            .min(logical.height.max(CHROME_BASE_HEIGHT));
-        apply_child_layout(&chrome, &view, logical.width, logical.height, clamped_h);
+    if let Some(wv) = app.get_webview(&view_label) {
+        let _ = wv.hide();
+        wv.close()
+            .map_err(|e| AppError::Browser(format!("Failed to close agent WebView: {e}")))?;
+    }
+
+    // Release only the live WebKitGTK GObject manager handle cleanly (disk files stay intact).
+    profile_manager::unregister_profile_manager(app, &storage_key);
+
+    for _ in 0..20 {
+        if app.get_webview(&view_label).is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Reveal the fallback active open agent (if another open agent was selected automatically)
+    if let Some(next_wv) = next_active_label.and_then(|l| app.get_webview(&l)) {
+        apply_webview_bounds(app, &next_wv, bounds);
+        let _ = next_wv.set_focus();
+    }
+
+    emit_open_agents_to_main(app, snapshot.clone());
+    Ok(snapshot)
+}
+
+/// Updates the active remote WebView's host bounds from the main window's React layout.
+pub fn set_host_bounds<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    bounds: HostBounds,
+) -> AppResult<()> {
+    let active_label = {
+        let mut reg = state
+            .windows
+            .lock()
+            .map_err(|_| AppError::Internal("WebView registry mutex poisoned".into()))?;
+        reg.set_host_bounds(bounds);
+        reg.active_agent_id()
+            .and_then(|id| reg.get(id))
+            .and_then(|entry| {
+                let has_err = entry
+                    .last_error
+                    .read()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if has_err {
+                    None
+                } else {
+                    Some(entry.view_label.clone())
+                }
+            })
+    };
+
+    if let Some(wv) = active_label.and_then(|l| app.get_webview(&l)) {
+        apply_webview_bounds(app, &wv, bounds);
     }
     Ok(())
 }
 
-pub fn apply_child_layout<R: Runtime>(
-    chrome: &Webview<R>,
-    view: &Webview<R>,
-    total_width: f64,
-    total_height: f64,
-    chrome_height: f64,
-) {
-    let w = total_width.max(100.0);
-    let ch = chrome_height
-        .max(CHROME_BASE_HEIGHT)
-        .min(total_height.max(CHROME_BASE_HEIGHT));
-    let vh = (total_height - ch).max(0.0);
-
-    let _ = chrome.set_position(LogicalPosition::new(0.0, 0.0));
-    let _ = chrome.set_size(LogicalSize::new(w, ch));
-
-    if vh <= 1.0 {
-        let _ = view.hide();
-    } else {
-        let _ = view.show();
-        let _ = view.set_position(LogicalPosition::new(0.0, ch));
-        let _ = view.set_size(LogicalSize::new(w, vh));
+/// Reapplies main window and active child WebView geometry on native OS window resize.
+pub fn handle_main_window_resized<R: Runtime>(app: &AppHandle<R>, logical_w: f64, logical_h: f64) {
+    if let Some(main_wv) = app.get_webview("main") {
+        let _ = main_wv.set_position(LogicalPosition::new(0.0, 0.0));
+        let _ = main_wv.set_size(LogicalSize::new(logical_w.max(100.0), logical_h.max(100.0)));
     }
+    let state = app.state::<AppState>();
+    let target = state.windows.lock().ok().and_then(|reg| {
+        let bounds = reg.host_bounds();
+        reg.active_agent_id()
+            .and_then(|id| reg.get(id))
+            .map(|e| (e.view_label.clone(), bounds))
+    });
+    if let Some((label, bounds)) = target {
+        if let Some(wv) = app.get_webview(&label) {
+            apply_webview_bounds(app, &wv, bounds);
+        }
+    }
+}
+
+pub fn hide_agent_webview<R: Runtime>(view: &Webview<R>) {
+    let _ = view.hide();
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::*;
+        let _ = view.with_webview(|wv| {
+            wv.inner().hide();
+        });
+    }
+}
+
+pub fn apply_webview_bounds<R: Runtime>(app: &AppHandle<R>, view: &Webview<R>, bounds: HostBounds) {
+    if !bounds.visible || bounds.width <= 2.0 || bounds.height <= 2.0 {
+        hide_agent_webview(view);
+        return;
+    }
+
+    let (max_w, max_h) = app
+        .get_window("main")
+        .and_then(|w| {
+            let scale = w.scale_factor().unwrap_or(1.0);
+            w.inner_size()
+                .ok()
+                .map(|p| p.to_logical::<f64>(scale))
+                .map(|l| (l.width, l.height))
+        })
+        .unwrap_or((4096.0, 4096.0));
+
+    let x = bounds.x.max(0.0).min((max_w - 20.0).max(0.0));
+    let y = bounds.y.max(0.0).min((max_h - 20.0).max(0.0));
+    let w = bounds.width.min((max_w - x).max(0.0));
+    let h = bounds.height.min((max_h - y).max(0.0));
+
+    if w <= 2.0 || h <= 2.0 {
+        hide_agent_webview(view);
+        return;
+    }
+
+    let _ = view.set_position(LogicalPosition::new(x, y));
+    let _ = view.set_size(LogicalSize::new(w, h));
+    let _ = view.show();
 
     #[cfg(target_os = "linux")]
     {
         use gtk::prelude::*;
-        let w_i = w.round() as i32;
-        let ch_i = ch.round() as i32;
-        let vh_i = vh.round().max(1.0) as i32;
+        let x_i = x.round() as i32;
+        let y_i = y.round() as i32;
+        let w_i = w.round().max(1.0) as i32;
+        let h_i = h.round().max(1.0) as i32;
 
-        let _ = chrome.with_webview(move |wv| {
-            let wk_wv = wv.inner();
-            wk_wv.set_size_request(w_i, ch_i);
-            if let Some(parent) = wk_wv.parent() {
-                if let Ok(fixed) = parent.downcast::<gtk::Fixed>() {
-                    fixed.move_(&wk_wv, 0, 0);
-                }
-            }
-        });
         let _ = view.with_webview(move |wv| {
             let wk_wv = wv.inner();
-            wk_wv.set_size_request(w_i, vh_i);
+            wk_wv.set_size_request(w_i, h_i);
             if let Some(parent) = wk_wv.parent() {
                 if let Ok(fixed) = parent.downcast::<gtk::Fixed>() {
-                    fixed.move_(&wk_wv, 0, ch_i);
+                    fixed.move_(&wk_wv, x_i, y_i);
                 }
             }
+            wk_wv.show();
         });
     }
 }
@@ -496,9 +606,53 @@ pub fn reload_agent_view<R: Runtime>(
     state: &AppState,
     agent_id: &str,
 ) -> AppResult<()> {
-    let view = resolve_open_view(app, state, agent_id)?;
-    view.reload()
-        .map_err(|e| AppError::Browser(format!("Failed to reload browser: {e}")))
+    let (view, fallback_url, bounds, should_clear_err) = {
+        let reg = state
+            .windows
+            .lock()
+            .map_err(|_| AppError::Internal("WebView registry mutex poisoned".into()))?;
+        let entry = reg.get(agent_id).ok_or_else(|| {
+            AppError::NotFound(format!("No open browser session for agent '{agent_id}'"))
+        })?;
+        let fallback = entry.session_info.category_homepage_url.clone();
+        let label = entry.view_label.clone();
+        let bounds = reg.host_bounds();
+        let is_active = reg.active_agent_id() == Some(agent_id);
+        let had_err = entry
+            .last_error
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        if let Ok(mut err_guard) = entry.last_error.write() {
+            *err_guard = None;
+        }
+        let view = app
+            .get_webview(&label)
+            .ok_or_else(|| AppError::NotFound(format!("Agent WebView '{label}' not found")))?;
+        (view, fallback, (bounds, is_active), had_err)
+    };
+
+    // If a prior WebKitWebProcess crash cleared the view's URI to empty/`about:blank`,
+    // explicitly navigate back to the category homepage URL so Retry recovers cleanly.
+    let current_uri = view.url().map(|u| u.to_string()).unwrap_or_default();
+    if current_uri.is_empty() || current_uri == "about:blank" || should_clear_err {
+        let target = if current_uri.starts_with("http") {
+            Url::parse(&current_uri).unwrap_or_else(|_| Url::parse(&fallback_url).unwrap())
+        } else {
+            Url::parse(&fallback_url)
+                .map_err(|e| AppError::Validation(format!("Invalid category homepage URL: {e}")))?
+        };
+        view.navigate(target)
+            .map_err(|e| AppError::Browser(format!("Failed to recover agent URL: {e}")))?;
+    } else {
+        view.reload()
+            .map_err(|e| AppError::Browser(format!("Failed to reload browser: {e}")))?;
+    }
+
+    if bounds.1 {
+        apply_webview_bounds(app, &view, bounds.0);
+    }
+    Ok(())
 }
 
 pub fn load_url_in_open_agent<R: Runtime>(
@@ -509,67 +663,40 @@ pub fn load_url_in_open_agent<R: Runtime>(
 ) -> AppResult<()> {
     let parsed = Url::parse(url_str)
         .map_err(|e| AppError::Validation(format!("Invalid destination URL '{url_str}': {e}")))?;
-    let view = resolve_open_view(app, state, agent_id)?;
+    let (view, bounds, is_active) = {
+        let mut reg = state
+            .windows
+            .lock()
+            .map_err(|_| AppError::Internal("WebView registry mutex poisoned".into()))?;
+        let bounds = reg.host_bounds();
+        let is_active = reg.active_agent_id() == Some(agent_id);
+        let entry = reg.get_mut(agent_id).ok_or_else(|| {
+            AppError::NotFound(format!("No open browser session for agent '{agent_id}'"))
+        })?;
+        if let Ok(mut err_guard) = entry.last_error.write() {
+            *err_guard = None;
+        }
+        entry.session_info.pending_destination_url = None;
+        let _ = app.emit_to(
+            EventTarget::webview("main"),
+            "browser:session-updated",
+            entry.session_info.clone(),
+        );
+        let view = app
+            .get_webview(&entry.view_label)
+            .ok_or_else(|| AppError::NotFound("Agent WebView not found".into()))?;
+        (view, bounds, is_active)
+    };
+
     view.navigate(parsed)
         .map_err(|e| AppError::Browser(format!("Failed to navigate to destination: {e}")))?;
-
-    if let Ok(mut reg) = state.windows.lock() {
-        if let Some(entry) = reg.get_mut(agent_id) {
-            entry.session_info.pending_destination_url = None;
-            let _ = app.emit_to(
-                EventTarget::webview(&entry.chrome_label),
-                "browser:session-updated",
-                entry.session_info.clone(),
-            );
-        }
+    if is_active {
+        apply_webview_bounds(app, &view, bounds);
     }
     Ok(())
 }
 
-/// Closes an open agent window gracefully and waits until its entry leaves the registry.
-pub async fn close_agent_window_and_wait<R: Runtime>(
-    app: &AppHandle<R>,
-    state: &AppState,
-    agent_id: &str,
-) -> AppResult<()> {
-    let win_label = {
-        let reg = state
-            .windows
-            .lock()
-            .map_err(|_| AppError::Internal("Window registry mutex poisoned".into()))?;
-        reg.get(agent_id).map(|w| w.window_label.clone())
-    };
-
-    let Some(label) = win_label else {
-        return Ok(());
-    };
-
-    if let Some(win) = app.get_window(&label) {
-        win.close()
-            .map_err(|e| AppError::Browser(format!("Failed to close agent window: {e}")))?;
-    }
-
-    for _ in 0..30 {
-        let still_open = state
-            .windows
-            .lock()
-            .map(|reg| reg.is_open(agent_id))
-            .unwrap_or(false);
-        if !still_open {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-
-    // Force-clean stale registry handle if window already vanished
-    if let Ok(mut reg) = state.windows.lock() {
-        reg.remove(agent_id);
-        emit_open_agents_to_main(app, reg.open_agent_ids());
-    }
-    Ok(())
-}
-
-/// Refreshes open agent window policies and session info after category, agent, or settings changes.
+/// Refreshes open agent policies and session metadata after category, agent, or settings updates.
 pub fn refresh_open_sessions<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
@@ -615,11 +742,8 @@ pub fn refresh_open_sessions<R: Runtime>(
             entry.session_info.pending_destination_url = Some(cat.homepage_url.clone());
         }
 
-        if let Some(win) = app.get_window(&entry.window_label) {
-            let _ = win.set_title(&format!("{} — {} | Agents Lab", agent.name, cat.name));
-        }
         let _ = app.emit_to(
-            EventTarget::webview(&entry.chrome_label),
+            EventTarget::webview("main"),
             "browser:session-updated",
             entry.session_info.clone(),
         );
@@ -635,7 +759,7 @@ fn resolve_open_view<R: Runtime>(
         let reg = state
             .windows
             .lock()
-            .map_err(|_| AppError::Internal("Window registry mutex poisoned".into()))?;
+            .map_err(|_| AppError::Internal("WebView registry mutex poisoned".into()))?;
         reg.get(agent_id)
             .map(|e| e.view_label.clone())
             .ok_or_else(|| AppError::NotFound(format!("No open browser for agent '{agent_id}'")))?
@@ -649,20 +773,21 @@ fn verify_and_attach_native_signals<R: Runtime>(
     content_webview: &Webview<R>,
     agent_id: &str,
     storage_key: &str,
-    chrome_label: &str,
     profile_dir: &std::path::Path,
+    nav_state_lock: Arc<RwLock<BrowserNavStateEvent>>,
+    last_error_lock: Arc<RwLock<Option<BrowserErrorEvent>>>,
 ) -> AppResult<()> {
     #[cfg(target_os = "linux")]
     {
         use gtk::prelude::*;
         use std::sync::mpsc;
-        use webkit2gtk::{LoadEvent, SettingsExt, WebViewExt};
+        use webkit2gtk::{LoadEvent, SettingsExt, WebProcessTerminationReason, WebViewExt};
 
+        let media_supported = profile_manager::gstreamer_autoaudiosink_available();
         let (tx, rx) = mpsc::channel();
         let expected_dir = profile_dir.to_path_buf();
         let storage_key_owned = storage_key.to_string();
         let agent_id_owned = agent_id.to_string();
-        let chrome_label_owned = chrome_label.to_string();
         let app_handle = app.clone();
 
         content_webview
@@ -678,16 +803,19 @@ fn verify_and_attach_native_signals<R: Runtime>(
                     return;
                 }
 
-                // Configure WebKitSettings for AI web apps (clipboard, media, developer tools in debug)
+                // Configure WebKitSettings defensively:
+                // Only enable GStreamer HTML5 audio/media pipelines when `autoaudiosink`
+                // exists on the host; otherwise `WebKitWebProcess` hits a NULL GObject
+                // crash when pages like `muse.ai` mount `<video>` elements.
                 if let Some(settings) = WebViewExt::settings(&wk_wv) {
                     settings.set_enable_javascript(true);
                     settings.set_javascript_can_access_clipboard(true);
-                    settings.set_enable_media(true);
-                    settings.set_enable_media_capabilities(true);
-                    settings.set_enable_media_stream(true);
-                    settings.set_enable_mediasource(true);
                     settings.set_enable_webgl(true);
-                    settings.set_enable_webaudio(true);
+                    settings.set_enable_media(media_supported);
+                    settings.set_enable_media_capabilities(media_supported);
+                    settings.set_enable_media_stream(media_supported);
+                    settings.set_enable_mediasource(media_supported);
+                    settings.set_enable_webaudio(media_supported);
                     #[cfg(debug_assertions)]
                     settings.set_enable_developer_extras(true);
                 }
@@ -695,11 +823,10 @@ fn verify_and_attach_native_signals<R: Runtime>(
                 // Loading progress signal (0.0..1.0)
                 let app_prog = app_handle.clone();
                 let agent_prog = agent_id_owned.clone();
-                let chrome_prog = chrome_label_owned.clone();
                 wk_wv.connect_estimated_load_progress_notify(move |web| {
                     let progress = web.estimated_load_progress();
                     let _ = app_prog.emit_to(
-                        EventTarget::webview(&chrome_prog),
+                        EventTarget::webview("main"),
                         "browser:progress",
                         BrowserProgressEvent {
                             agent_id: agent_prog.clone(),
@@ -712,22 +839,29 @@ fn verify_and_attach_native_signals<R: Runtime>(
                 let emit_nav = {
                     let app_n = app_handle.clone();
                     let agent_n = agent_id_owned.clone();
-                    let chrome_n = chrome_label_owned.clone();
+                    let nav_lock = nav_state_lock.clone();
+                    let err_lock = last_error_lock.clone();
                     move |web: &webkit2gtk::WebView, loading: bool| {
                         let url = web.uri().map(|u| u.to_string()).unwrap_or_default();
                         let title = web.title().map(|t| t.to_string()).unwrap_or_default();
-                        let _ = app_n.emit_to(
-                            EventTarget::webview(&chrome_n),
-                            "browser:nav-state",
-                            BrowserNavStateEvent {
-                                agent_id: agent_n.clone(),
-                                url,
-                                title,
-                                can_go_back: web.can_go_back(),
-                                can_go_forward: web.can_go_forward(),
-                                loading,
-                            },
-                        );
+                        let evt = BrowserNavStateEvent {
+                            agent_id: agent_n.clone(),
+                            url,
+                            title,
+                            can_go_back: web.can_go_back(),
+                            can_go_forward: web.can_go_forward(),
+                            loading,
+                        };
+                        if loading {
+                            if let Ok(mut g) = err_lock.write() {
+                                *g = None;
+                            }
+                        }
+                        if let Ok(mut g) = nav_lock.write() {
+                            *g = evt.clone();
+                        }
+                        let _ =
+                            app_n.emit_to(EventTarget::webview("main"), "browser:nav-state", evt);
                     }
                 };
 
@@ -752,18 +886,31 @@ fn verify_and_attach_native_signals<R: Runtime>(
                     emit_nav_uri(web, web.is_loading());
                 });
 
+                // Helper to emit error AND hide active WebView so React renders the Retry card cleanly
+                let publish_error = {
+                    let app_e = app_handle.clone();
+                    let agent_e = agent_id_owned.clone();
+                    let err_lock = last_error_lock.clone();
+                    move |web: &webkit2gtk::WebView, evt: BrowserErrorEvent| {
+                        if let Ok(mut g) = err_lock.write() {
+                            *g = Some(evt.clone());
+                        }
+                        web.hide();
+                        let _ = app_e.emit_to(EventTarget::webview("main"), "browser:error", evt);
+                        tracing::warn!(agent_id = %agent_e, "Surfaced browser error state to UI");
+                    }
+                };
+
                 // Network / DNS / HTTP load failure
-                let app_err = app_handle.clone();
+                let pub_err_load = publish_error.clone();
                 let agent_err = agent_id_owned.clone();
-                let chrome_err = chrome_label_owned.clone();
-                wk_wv.connect_load_failed(move |_web, _evt, failing_uri, gerr| {
-                    // Ignore cancellation errors (code 302 in WebKitNetworkError: Load request cancelled)
+                wk_wv.connect_load_failed(move |web, _evt, failing_uri, gerr| {
+                    // Ignore benign cancellation errors (e.g., navigation superseded by redirect/policy)
                     if gerr.message().contains("cancelled") || gerr.message().contains("canceled") {
                         return false;
                     }
-                    let _ = app_err.emit_to(
-                        EventTarget::webview(&chrome_err),
-                        "browser:error",
+                    pub_err_load(
+                        web,
                         BrowserErrorEvent {
                             agent_id: agent_err.clone(),
                             code: -1,
@@ -775,14 +922,12 @@ fn verify_and_attach_native_signals<R: Runtime>(
                 });
 
                 // TLS certificate failure
-                let app_tls = app_handle.clone();
+                let pub_err_tls = publish_error.clone();
                 let agent_tls = agent_id_owned.clone();
-                let chrome_tls = chrome_label_owned.clone();
                 wk_wv.connect_load_failed_with_tls_errors(
-                    move |_web, failing_uri, _cert, tls_flags| {
-                        let _ = app_tls.emit_to(
-                            EventTarget::webview(&chrome_tls),
-                            "browser:error",
+                    move |web, failing_uri, _cert, tls_flags| {
+                        pub_err_tls(
+                            web,
                             BrowserErrorEvent {
                                 agent_id: agent_tls.clone(),
                                 code: -2,
@@ -795,6 +940,40 @@ fn verify_and_attach_native_signals<R: Runtime>(
                         false
                     },
                 );
+
+                // WebProcess termination (prevents unexplained silent blank gray WebViews)
+                let pub_err_proc = publish_error;
+                let agent_proc = agent_id_owned.clone();
+                let nav_proc = nav_state_lock.clone();
+                wk_wv.connect_web_process_terminated(move |web, reason| {
+                    let desc = match reason {
+                        WebProcessTerminationReason::Crashed => {
+                            "The browser renderer process crashed while rendering this page."
+                        }
+                        WebProcessTerminationReason::ExceededMemoryLimit => {
+                            "The browser renderer process exceeded memory limits."
+                        }
+                        WebProcessTerminationReason::TerminatedByApi => {
+                            "The browser renderer process was terminated."
+                        }
+                        _ => "The browser renderer process terminated unexpectedly.",
+                    };
+                    let failing_url = nav_proc.read().map(|g| g.url.clone()).unwrap_or_default();
+                    tracing::error!(
+                        agent_id = %agent_proc,
+                        reason = ?reason,
+                        "WebKitWebProcess terminated"
+                    );
+                    pub_err_proc(
+                        web,
+                        BrowserErrorEvent {
+                            agent_id: agent_proc.clone(),
+                            code: -3,
+                            description: desc.to_string(),
+                            failing_url,
+                        },
+                    );
+                });
 
                 // Desktop browser shortcuts inside the active WebView: Ctrl+R, Alt+Left, Alt+Right
                 wk_wv.connect_key_press_event(move |web, key| {
@@ -839,8 +1018,9 @@ fn verify_and_attach_native_signals<R: Runtime>(
             content_webview,
             agent_id,
             storage_key,
-            chrome_label,
             profile_dir,
+            nav_state_lock,
+            last_error_lock,
         );
         Ok(())
     }

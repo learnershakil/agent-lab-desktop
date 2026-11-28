@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { ExternalLink, GripVertical, MoreVertical, Timer } from 'lucide-react';
+import { GripVertical, Timer, X } from 'lucide-react';
 import { getAvatarColor } from '../../../constants/theme';
 import { useLongPressTimer } from '../../../hooks/useLongPressTimer';
 import type { AgentProfile, Category } from '../../../types';
@@ -13,6 +13,7 @@ interface AgentCardProps {
   isOpen: boolean;
   onOpen: (agent: AgentProfile) => void;
   onManage: (agent: AgentProfile) => void;
+  onExit: (agentId: string) => void;
 }
 
 export const AgentCard: React.FC<AgentCardProps> = ({
@@ -21,6 +22,7 @@ export const AgentCard: React.FC<AgentCardProps> = ({
   isOpen,
   onOpen,
   onManage,
+  onExit,
 }) => {
   const {
     attributes,
@@ -134,35 +136,28 @@ export const AgentCard: React.FC<AgentCardProps> = ({
         </div>
       </div>
 
-      <div className="agent-card-actions">
-        {isPressing ? (
-          <span className="hold-status-pill">
-            <Timer size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
-            Holding 3s...
-          </span>
-        ) : (
-          <>
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon"
-              title={`Open ${agent.name}`}
-              aria-label={`Launch ${agent.name}`}
-              onClick={() => onOpen(agent)}
-            >
-              <ExternalLink size={15} />
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon"
-              title={`Manage ${agent.name}`}
-              aria-label={`Manage ${agent.name}`}
-              onClick={() => onManage(agent)}
-            >
-              <MoreVertical size={15} />
-            </button>
-          </>
-        )}
-      </div>
+      {isPressing && (
+        <span className="hold-status-pill">
+          <Timer size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
+          Holding 3s...
+        </span>
+      )}
+
+      {!isPressing && isOpen && (
+        <button
+          type="button"
+          className="exit-agent-btn"
+          title="Exit Agent"
+          aria-label={`Exit Agent ${agent.name}`}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onExit(agent.id);
+          }}
+        >
+          <X size={14} />
+        </button>
+      )}
     </div>
   );
 };

@@ -12,24 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { getAvatarColor } from '../../../constants/theme';
-import {
-  browserLoadDestination,
-  browserNavigateBack,
-  browserNavigateForward,
-  browserReload,
-  browserSetChromeHeight,
-  formatBackendError,
-  getAgentStorageStats,
-  getBrowserSessionInfo,
-} from '../../../lib/tauri/commands';
-import {
-  onBrowserBlockedUrl,
-  onBrowserDownload,
-  onBrowserError,
-  onBrowserNavState,
-  onBrowserProgress,
-  onBrowserSessionUpdated,
-} from '../../../lib/tauri/events';
+import { getAgentStorageStats } from '../../../lib/tauri/commands';
 import type {
   AgentStorageStats,
   BrowserBlockedUrlEvent,
@@ -41,150 +24,59 @@ import type {
 import { formatBytes, getInitials } from '../../../utils/formatting';
 
 interface BrowserChromeProps {
-  agentId: string;
+  session: BrowserSessionInfo;
+  navState: BrowserNavStateEvent;
+  progress: number;
+  blockedWarning: BrowserBlockedUrlEvent | null;
+  errorInfo: BrowserErrorEvent | null;
+  downloadNote: BrowserDownloadEvent | null;
+  hostSlotRef: React.RefObject<HTMLDivElement | null>;
+  onBack: () => void;
+  onForward: () => void;
+  onReload: () => void;
+  onOpenHome: () => void;
+  onLoadDestination: (url: string) => void;
+  onDismissBlocked: () => void;
+  onDismissDownload: () => void;
 }
 
-const BASE_CHROME_HEIGHT = 60;
-
-export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
-  const [session, setSession] = useState<BrowserSessionInfo | null>(null);
+export const BrowserChrome: React.FC<BrowserChromeProps> = ({
+  session,
+  navState,
+  progress,
+  blockedWarning,
+  errorInfo,
+  downloadNote,
+  hostSlotRef,
+  onBack,
+  onForward,
+  onReload,
+  onOpenHome,
+  onLoadDestination,
+  onDismissBlocked,
+  onDismissDownload,
+}) => {
   const [stats, setStats] = useState<AgentStorageStats | null>(null);
-  const [navState, setNavState] = useState<BrowserNavStateEvent>({
-    agentId,
-    url: '',
-    title: '',
-    canGoBack: false,
-    canGoForward: false,
-    loading: true,
-  });
-  const [progress, setProgress] = useState(0);
-  const [blockedWarning, setBlockedWarning] = useState<BrowserBlockedUrlEvent | null>(null);
-  const [errorInfo, setErrorInfo] = useState<BrowserErrorEvent | null>(null);
-  const [downloadNote, setDownloadNote] = useState<BrowserDownloadEvent | null>(null);
   const [showInfo, setShowInfo] = useState(false);
 
   useEffect(() => {
     let active = true;
-    getBrowserSessionInfo(agentId)
-      .then((info) => {
-        if (active) setSession(info);
-      })
-      .catch(() => {});
-
-    getAgentStorageStats(agentId)
-      .then((s) => {
-        if (active) setStats(s);
-      })
-      .catch(() => {});
-
-    const unlisteners: Array<() => void> = [];
-    Promise.all([
-      onBrowserNavState((evt) => {
-        if (evt.agentId === agentId) {
-          setNavState(evt);
-          if (evt.loading) setErrorInfo(null);
-        }
-      }),
-      onBrowserProgress((evt) => {
-        if (evt.agentId === agentId) {
-          setProgress(evt.progress);
-        }
-      }),
-      onBrowserError((evt) => {
-        if (evt.agentId === agentId) {
-          setErrorInfo(evt);
-        }
-      }),
-      onBrowserBlockedUrl((evt) => {
-        if (evt.agentId === agentId) {
-          setBlockedWarning(evt);
-        }
-      }),
-      onBrowserDownload((evt) => {
-        if (evt.agentId === agentId) {
-          setDownloadNote(evt);
-        }
-      }),
-      onBrowserSessionUpdated((info) => {
-        if (info.agentId === agentId) {
-          setSession(info);
-        }
-      }),
-    ]).then((fns) => {
-      if (active) {
-        unlisteners.push(...fns);
-      } else {
-        fns.forEach((fn) => fn());
-      }
-    });
-
+    if (showInfo) {
+      getAgentStorageStats(session.agentId)
+        .then((s) => {
+          if (active) setStats(s);
+        })
+        .catch(() => {});
+    }
     return () => {
       active = false;
-      unlisteners.forEach((fn) => fn());
     };
-  }, [agentId]);
+  }, [session.agentId, showInfo]);
 
-  useEffect(() => {
-    if (showInfo) {
-      getAgentStorageStats(agentId).then(setStats).catch(() => {});
-    }
-  }, [agentId, showInfo]);
+  const activeStats = stats?.storageKey === session.storageKey ? stats : null;
 
-  // Dynamically expand or contract the top chrome child WebView so banners,
-  // session info drawer, and error overlays never clip or cover content unexpectedly.
-  useEffect(() => {
-    let targetHeight = BASE_CHROME_HEIGHT;
-    if (errorInfo) {
-      targetHeight = 1400;
-    } else {
-      if (blockedWarning) targetHeight += 38;
-      if (session?.pendingDestinationUrl) targetHeight += 42;
-      if (downloadNote) targetHeight += 34;
-      if (showInfo) targetHeight += 172;
-    }
-    browserSetChromeHeight(agentId, targetHeight).catch(() => {});
-  }, [
-    agentId,
-    blockedWarning,
-    downloadNote,
-    errorInfo,
-    session?.pendingDestinationUrl,
-    showInfo,
-  ]);
-
-  // Keyboard shortcuts when toolbar has focus
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') {
-        e.preventDefault();
-        setErrorInfo(null);
-        browserReload(agentId).catch(() => {});
-      } else if (e.altKey && e.key === 'ArrowLeft') {
-        e.preventDefault();
-        browserNavigateBack(agentId).catch(() => {});
-      } else if (e.altKey && e.key === 'ArrowRight') {
-        e.preventDefault();
-        browserNavigateForward(agentId).catch(() => {});
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [agentId]);
-
-  const handleRetry = () => {
-    setErrorInfo(null);
-    browserReload(agentId).catch((err) => {
-      setErrorInfo({
-        agentId,
-        code: -1,
-        description: formatBackendError(err),
-        failingUrl: navState.url || session?.categoryHomepageUrl || '',
-      });
-    });
-  };
-
-  const displayUrl = navState.url || session?.categoryHomepageUrl || '';
-  let displayHost = session?.categoryHost || 'agent';
+  const displayUrl = navState.url || session.categoryHomepageUrl;
+  let displayHost = session.categoryHost || 'agent';
   try {
     if (displayUrl) {
       displayHost = new URL(displayUrl).hostname || displayHost;
@@ -193,10 +85,10 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
     // Keep fallback host
   }
 
-  const avatarColor = getAvatarColor(agentId);
+  const avatarColor = getAvatarColor(session.agentId);
 
   return (
-    <div className="browser-chrome-shell">
+    <div className="integrated-browser-pane" data-testid={`browser-pane-${session.agentId}`}>
       <div className="browser-toolbar">
         <div className="browser-nav-group">
           <button
@@ -205,7 +97,7 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
             title="Back (Alt+Left)"
             aria-label="Back"
             disabled={!navState.canGoBack}
-            onClick={() => browserNavigateBack(agentId)}
+            onClick={onBack}
           >
             <ArrowLeft size={16} />
           </button>
@@ -215,7 +107,7 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
             title="Forward (Alt+Right)"
             aria-label="Forward"
             disabled={!navState.canGoForward}
-            onClick={() => browserNavigateForward(agentId)}
+            onClick={onForward}
           >
             <ArrowRight size={16} />
           </button>
@@ -224,14 +116,14 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
             className="btn btn-ghost btn-icon"
             title="Reload (Ctrl+R)"
             aria-label="Reload"
-            onClick={handleRetry}
+            onClick={onReload}
           >
             <RotateCw size={15} className={navState.loading ? 'spin' : undefined} />
           </button>
         </div>
 
         <div className="browser-agent-pill">
-          {session?.agentAvatarUrl ? (
+          {session.agentAvatarUrl ? (
             <img
               src={session.agentAvatarUrl}
               alt={session.agentName}
@@ -254,7 +146,7 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
                 flexShrink: 0,
               }}
             >
-              {getInitials(session?.agentName || 'A')}
+              {getInitials(session.agentName)}
             </div>
           )}
 
@@ -269,21 +161,19 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
                   textOverflow: 'ellipsis',
                 }}
               >
-                {session?.agentName || 'Agent Browser'}
+                {session.agentName}
               </span>
-              {session && (
-                <span className="category-badge" style={{ padding: '1px 7px', fontSize: 10 }}>
-                  <span
-                    className="category-dot"
-                    style={{
-                      width: 7,
-                      height: 7,
-                      backgroundColor: session.categoryColor || '#F97316',
-                    }}
-                  />
-                  {session.categoryName}
-                </span>
-              )}
+              <span className="category-badge" style={{ padding: '1px 7px', fontSize: 10 }}>
+                <span
+                  className="category-dot"
+                  style={{
+                    width: 7,
+                    height: 7,
+                    backgroundColor: session.categoryColor || '#F97316',
+                  }}
+                />
+                {session.categoryName}
+              </span>
               {navState.loading && (
                 <span style={{ fontSize: 11, color: '#FB923C', fontWeight: 600 }}>Loading...</span>
               )}
@@ -300,7 +190,7 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
                 textOverflow: 'ellipsis',
               }}
             >
-              {session?.strictSandbox ? (
+              {session.strictSandbox ? (
                 <Lock size={10} color="#FB923C" />
               ) : (
                 <LockOpen size={10} color="#A1A1AA" />
@@ -337,7 +227,7 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
         )}
       </div>
 
-      {session?.pendingDestinationUrl && (
+      {session.pendingDestinationUrl && (
         <div className="browser-banner info">
           <span>
             Category destination updated to{' '}
@@ -348,9 +238,7 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
             type="button"
             className="btn btn-orange"
             style={{ padding: '4px 10px', fontSize: 11 }}
-            onClick={() =>
-              browserLoadDestination(agentId, session.pendingDestinationUrl!).catch(() => {})
-            }
+            onClick={() => onLoadDestination(session.pendingDestinationUrl!)}
           >
             Load New Destination
           </button>
@@ -368,7 +256,7 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
             className="btn btn-ghost btn-icon"
             style={{ padding: 2 }}
             aria-label="Dismiss warning"
-            onClick={() => setBlockedWarning(null)}
+            onClick={onDismissBlocked}
           >
             <X size={14} />
           </button>
@@ -386,14 +274,14 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
             className="btn btn-ghost btn-icon"
             style={{ padding: 2 }}
             aria-label="Dismiss download notice"
-            onClick={() => setDownloadNote(null)}
+            onClick={onDismissDownload}
           >
             <X size={14} />
           </button>
         </div>
       )}
 
-      {showInfo && session && (
+      {showInfo && (
         <div className="browser-info-drawer">
           <div>
             <span style={{ color: 'var(--text-muted)' }}>Agent UUID: </span>
@@ -409,7 +297,12 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
           </div>
           <div>
             <span style={{ color: 'var(--text-muted)' }}>Sandbox Policy: </span>
-            <span style={{ color: session.strictSandbox ? '#FB923C' : 'var(--text-secondary)', fontWeight: 700 }}>
+            <span
+              style={{
+                color: session.strictSandbox ? '#FB923C' : 'var(--text-secondary)',
+                fontWeight: 700,
+              }}
+            >
               {session.strictSandbox ? 'Strict Agent Sandbox' : 'Open Sandbox (Isolated Storage)'}
             </span>
           </div>
@@ -422,7 +315,9 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
           <div>
             <span style={{ color: 'var(--text-muted)' }}>Disk Footprint: </span>
             <span>
-              {stats ? `${formatBytes(stats.diskSizeBytes)} (${stats.fileCount} files)` : 'Calculating...'}
+              {activeStats
+                ? `${formatBytes(activeStats.diskSizeBytes)} (${activeStats.fileCount} files)`
+                : 'Calculating...'}
             </span>
           </div>
           <div>
@@ -432,37 +327,65 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({ agentId }) => {
         </div>
       )}
 
-      {errorInfo && (
-        <div className="browser-error-overlay">
-          <div className="state-card" style={{ margin: 0 }}>
-            <div
-              className="empty-icon-badge"
-              style={{ background: 'rgba(245,158,11,0.16)', borderColor: 'rgba(245,158,11,0.4)' }}
-            >
-              {errorInfo.code === -2 ? (
-                <AlertTriangle size={28} color="#F59E0B" />
-              ) : (
-                <WifiOff size={28} color="#F59E0B" />
-              )}
-            </div>
-            <div>
-              <h2 style={{ margin: 0, fontSize: 18 }}>Failed to Load Page</h2>
-              <p style={{ margin: '8px 0 0', fontSize: 13, color: 'var(--text-secondary)' }}>
-                {errorInfo.description}
-              </p>
-              {errorInfo.failingUrl && (
-                <p className="mono" style={{ margin: '6px 0 0', fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all' }}>
-                  {errorInfo.failingUrl}
+      <div ref={hostSlotRef} className="browser-host-slot">
+        {errorInfo ? (
+          <div className="browser-error-overlay">
+            <div className="state-card" style={{ margin: 0 }}>
+              <div
+                className="empty-icon-badge"
+                style={{
+                  background: 'rgba(245,158,11,0.16)',
+                  borderColor: 'rgba(245,158,11,0.4)',
+                }}
+              >
+                {errorInfo.code === -2 ? (
+                  <AlertTriangle size={28} color="#F59E0B" />
+                ) : (
+                  <WifiOff size={28} color="#F59E0B" />
+                )}
+              </div>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18 }}>
+                  {errorInfo.code === -3 ? 'Renderer Process Interrupted' : 'Failed to Load Page'}
+                </h2>
+                <p style={{ margin: '8px 0 0', fontSize: 13, color: 'var(--text-secondary)' }}>
+                  {errorInfo.description}
                 </p>
-              )}
+                {errorInfo.failingUrl && (
+                  <p
+                    className="mono"
+                    style={{
+                      margin: '6px 0 0',
+                      fontSize: 11,
+                      color: 'var(--text-muted)',
+                      wordBreak: 'break-all',
+                    }}
+                  >
+                    {errorInfo.failingUrl}
+                  </p>
+                )}
+              </div>
+              <div style={{ display: 'flex', gap: 10 }}>
+                <button type="button" className="btn btn-primary" onClick={onReload}>
+                  <RotateCw size={15} />
+                  Retry
+                </button>
+                <button type="button" className="btn btn-secondary" onClick={onOpenHome}>
+                  Open Homepage
+                </button>
+              </div>
             </div>
-            <button type="button" className="btn btn-primary" onClick={handleRetry}>
-              <RotateCw size={15} />
-              Retry
-            </button>
           </div>
-        </div>
-      )}
+        ) : (
+          <div className="browser-host-placeholder" aria-hidden="true">
+            {navState.loading && (
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                Loading {displayHost}...
+              </span>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

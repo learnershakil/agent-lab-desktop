@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import {
   ChevronRight,
   Edit3,
-  FolderCog,
   Image as ImageIcon,
   Layers,
   RefreshCw,
@@ -23,7 +22,6 @@ interface AgentManagementModalProps {
   onUpdateAgent: (input: UpdateAgentInput) => Promise<void>;
   onClearBrowserData: (agentId: string) => Promise<void>;
   onDeleteAgent: (agentId: string) => Promise<void>;
-  onOpenCategoryManager: () => void;
 }
 
 type ManagementView =
@@ -42,7 +40,6 @@ export const AgentManagementModal: React.FC<AgentManagementModalProps> = ({
   onUpdateAgent,
   onClearBrowserData,
   onDeleteAgent,
-  onOpenCategoryManager,
 }) => {
   if (!visible || !agent) return null;
 
@@ -56,12 +53,13 @@ export const AgentManagementModal: React.FC<AgentManagementModalProps> = ({
       onUpdateAgent={onUpdateAgent}
       onClearBrowserData={onClearBrowserData}
       onDeleteAgent={onDeleteAgent}
-      onOpenCategoryManager={onOpenCategoryManager}
     />
   );
 };
 
-const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'agent'> & { agent: AgentProfile }> = ({
+const ManagementContent: React.FC<
+  Omit<AgentManagementModalProps, 'visible' | 'agent'> & { agent: AgentProfile }
+> = ({
   agent,
   categories,
   isOpenInBrowser,
@@ -69,7 +67,6 @@ const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'a
   onUpdateAgent,
   onClearBrowserData,
   onDeleteAgent,
-  onOpenCategoryManager,
 }) => {
   const [view, setView] = useState<ManagementView>('menu');
   const [name, setName] = useState(agent.name);
@@ -153,7 +150,12 @@ const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'a
   const avatarRemoved = avatarAction === '';
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={`Manage ${agent.name}`}>
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Manage ${agent.name}`}
+    >
       <div className="modal-panel">
         <div className="modal-header plain">
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
@@ -172,7 +174,10 @@ const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'a
               </div>
             )}
             <div style={{ minWidth: 0 }}>
-              <h2 className="modal-title" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              <h2
+                className="modal-title"
+                style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+              >
                 {agent.name}
               </h2>
               <p className="modal-subtitle mono" style={{ color: 'var(--text-muted)' }}>
@@ -202,7 +207,10 @@ const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'a
                 setView('edit');
               }}
             >
-              <span className="menu-action-icon" style={{ background: 'var(--primary-bg)', color: 'var(--primary-light)' }}>
+              <span
+                className="menu-action-icon"
+                style={{ background: 'var(--primary-bg)', color: 'var(--primary-light)' }}
+              >
                 <Edit3 size={18} />
               </span>
               <span style={{ flex: 1 }}>
@@ -222,13 +230,16 @@ const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'a
                 setView('change_category');
               }}
             >
-              <span className="menu-action-icon" style={{ background: 'rgba(59,130,246,0.14)', color: '#60a5fa' }}>
+              <span
+                className="menu-action-icon"
+                style={{ background: 'rgba(59,130,246,0.14)', color: '#60a5fa' }}
+              >
                 <Layers size={18} />
               </span>
               <span style={{ flex: 1 }}>
                 <strong style={{ display: 'block', fontSize: 14 }}>Change Category</strong>
                 <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Switch website destination while preserving cookies & storage.
+                  Switch website destination while preserving cookies &amp; storage.
                 </span>
               </span>
               <ChevronRight size={16} color="var(--text-muted)" />
@@ -242,12 +253,15 @@ const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'a
                 setView('confirm_clear');
               }}
             >
-              <span className="menu-action-icon" style={{ background: 'rgba(245,158,11,0.14)', color: '#fbbf24' }}>
+              <span
+                className="menu-action-icon"
+                style={{ background: 'rgba(245,158,11,0.14)', color: '#fbbf24' }}
+              >
                 <RefreshCw size={18} />
               </span>
               <span style={{ flex: 1 }}>
                 <strong style={{ display: 'block', fontSize: 14, color: '#fbbf24' }}>
-                  Clear Browser Data
+                  Clear Browsing Data
                 </strong>
                 <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                   Wipes cookies, localStorage, IndexedDB, and cache for this agent only.
@@ -264,7 +278,10 @@ const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'a
                 setView('confirm_delete');
               }}
             >
-              <span className="menu-action-icon" style={{ background: 'rgba(239,68,68,0.14)', color: '#f87171' }}>
+              <span
+                className="menu-action-icon"
+                style={{ background: 'rgba(239,68,68,0.14)', color: '#f87171' }}
+              >
                 <Trash2 size={18} />
               </span>
               <span style={{ flex: 1 }}>
@@ -272,29 +289,7 @@ const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'a
                   Delete Agent
                 </strong>
                 <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Closes browser, deletes profile storage directory and agent metadata.
-                </span>
-              </span>
-              <ChevronRight size={16} color="var(--text-muted)" />
-            </button>
-
-            <button
-              type="button"
-              className="menu-action-btn"
-              onClick={() => {
-                onClose();
-                onOpenCategoryManager();
-              }}
-            >
-              <span className="menu-action-icon" style={{ background: 'rgba(255,255,255,0.08)', color: '#e4e4e7' }}>
-                <FolderCog size={18} />
-              </span>
-              <span style={{ flex: 1 }}>
-                <strong style={{ display: 'block', fontSize: 14 }}>
-                  Manage Categories / Create Category
-                </strong>
-                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Edit category URLs, add custom AI providers, or configure auth domains.
+                  Exits live session and permanently deletes profile storage and metadata.
                 </span>
               </span>
               <ChevronRight size={16} color="var(--text-muted)" />
@@ -396,7 +391,7 @@ const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'a
             {isOpenInBrowser && (
               <div className="inline-warning">
                 <span>
-                  This agent window is currently open. Changing its category preserves your active
+                  This agent session is currently live. Changing its category preserves your active
                   session and offers a reload prompt inside the browser toolbar.
                 </span>
               </div>
@@ -451,9 +446,9 @@ const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'a
           <div className="modal-body">
             <div className="inline-warning">
               <span>
-                This will close any open browser window for <strong>{agent.name}</strong> and
-                permanently erase its cookies, localStorage, IndexedDB, and cache. Your agent
-                card and other agents remain untouched.
+                This will close any live browser view for <strong>{agent.name}</strong> and
+                permanently erase its cookies, localStorage, IndexedDB, and cache. Your agent entry
+                and other agents remain untouched.
               </span>
             </div>
 
@@ -474,7 +469,7 @@ const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'a
                 disabled={busy}
                 onClick={() => handleDestructive(() => onClearBrowserData(agent.id))}
               >
-                {busy ? 'Clearing...' : 'Clear Browser Data'}
+                {busy ? 'Clearing...' : 'Confirm Clear Data'}
               </button>
             </div>
           </div>
@@ -484,7 +479,7 @@ const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'a
           <div className="modal-body">
             <div className="inline-error">
               <span>
-                Permanently delete <strong>{agent.name}</strong>? Its browser window, isolated
+                Permanently delete <strong>{agent.name}</strong>? Its live WebView, isolated
                 storage directory, and metadata will be removed immediately.
               </span>
             </div>
@@ -506,7 +501,7 @@ const ManagementContent: React.FC<Omit<AgentManagementModalProps, 'visible' | 'a
                 disabled={busy}
                 onClick={() => handleDestructive(() => onDeleteAgent(agent.id))}
               >
-                {busy ? 'Deleting...' : 'Delete Agent'}
+                {busy ? 'Deleting...' : 'Confirm Delete Agent'}
               </button>
             </div>
           </div>

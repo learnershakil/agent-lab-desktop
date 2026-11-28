@@ -1,7 +1,9 @@
 use serde::Serialize;
 use tauri::{AppHandle, Runtime, State, Webview};
 
-use crate::browser::browser_events::BrowserSessionInfo;
+use crate::browser::browser_events::{
+    HostBounds, OpenAgentSessionPayload, WorkspaceSessionsSnapshot,
+};
 use crate::browser::{browser_manager, profile_manager};
 use crate::commands::ensure_trusted_webview;
 use crate::error::{AppError, AppResult};
@@ -23,22 +25,43 @@ pub async fn open_agent_browser<R: Runtime>(
     webview: Webview<R>,
     state: State<'_, AppState>,
     agent_id: String,
-) -> AppResult<BrowserSessionInfo> {
+) -> AppResult<OpenAgentSessionPayload> {
     ensure_trusted_webview(&webview)?;
     browser_service::open_agent(&app, &state, &agent_id).await
 }
 
 #[tauri::command]
-pub async fn list_open_agent_ids<R: Runtime>(
+pub async fn exit_agent_browser<R: Runtime>(
+    app: AppHandle<R>,
     webview: Webview<R>,
     state: State<'_, AppState>,
-) -> AppResult<Vec<String>> {
+    agent_id: String,
+) -> AppResult<WorkspaceSessionsSnapshot> {
+    ensure_trusted_webview(&webview)?;
+    browser_service::exit_agent(&app, &state, &agent_id).await
+}
+
+#[tauri::command]
+pub async fn set_active_agent_overview<R: Runtime>(
+    app: AppHandle<R>,
+    webview: Webview<R>,
+    state: State<'_, AppState>,
+) -> AppResult<WorkspaceSessionsSnapshot> {
+    ensure_trusted_webview(&webview)?;
+    browser_manager::show_all_agents_overview(&app, &state)
+}
+
+#[tauri::command]
+pub async fn get_workspace_sessions<R: Runtime>(
+    webview: Webview<R>,
+    state: State<'_, AppState>,
+) -> AppResult<WorkspaceSessionsSnapshot> {
     ensure_trusted_webview(&webview)?;
     let reg = state
         .windows
         .lock()
-        .map_err(|_| AppError::Internal("Window registry poisoned".into()))?;
-    Ok(reg.open_agent_ids())
+        .map_err(|_| AppError::Internal("WebView registry poisoned".into()))?;
+    Ok(reg.snapshot())
 }
 
 #[tauri::command]
@@ -46,7 +69,7 @@ pub async fn get_browser_session_info<R: Runtime>(
     webview: Webview<R>,
     state: State<'_, AppState>,
     agent_id: String,
-) -> AppResult<BrowserSessionInfo> {
+) -> AppResult<OpenAgentSessionPayload> {
     ensure_trusted_webview(&webview)?;
     browser_service::get_open_session_info(&state, &agent_id)
 }
@@ -95,7 +118,7 @@ pub async fn browser_reload_active<R: Runtime>(
         let reg = state
             .windows
             .lock()
-            .map_err(|_| AppError::Internal("Window registry poisoned".into()))?;
+            .map_err(|_| AppError::Internal("WebView registry poisoned".into()))?;
         reg.active_agent_id().map(str::to_string)
     };
     if let Some(id) = active_id {
@@ -117,26 +140,14 @@ pub async fn browser_load_destination<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn browser_set_chrome_height<R: Runtime>(
+pub async fn browser_set_host_bounds<R: Runtime>(
     app: AppHandle<R>,
     webview: Webview<R>,
     state: State<'_, AppState>,
-    agent_id: String,
-    height: f64,
+    bounds: HostBounds,
 ) -> AppResult<()> {
     ensure_trusted_webview(&webview)?;
-    browser_manager::set_chrome_height(&app, &state, &agent_id, height)
-}
-
-#[tauri::command]
-pub async fn close_agent_browser<R: Runtime>(
-    app: AppHandle<R>,
-    webview: Webview<R>,
-    state: State<'_, AppState>,
-    agent_id: String,
-) -> AppResult<()> {
-    ensure_trusted_webview(&webview)?;
-    browser_manager::close_agent_window_and_wait(&app, &state, &agent_id).await
+    browser_manager::set_host_bounds(&app, &state, bounds)
 }
 
 #[tauri::command]

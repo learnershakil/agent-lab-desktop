@@ -1,9 +1,9 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Trusted capabilities strictly scoped to local dashboard and browser-chrome webviews. Remote agent webviews receive NO capabilities.",
-  "windows": ["main", "agent-win-*"],
-  "webviews": ["main", "agent-chrome-*"],
+  "description": "Trusted capabilities strictly scoped to the main local UI webview. Remote agent webviews receive NO capabilities.",
+  "windows": ["main"],
+  "webviews": ["main"],
   "permissions": [
     "core:default",
     "dialog:allow-open"

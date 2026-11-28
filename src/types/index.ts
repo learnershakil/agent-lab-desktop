@@ -37,6 +37,8 @@ export interface EngineDiagnostics {
   engineVersion: string;
   isolationMechanism: string;
   isolationSupported: boolean;
+  mediaPlaybackEnabled: boolean;
+  mediaStatusNote: string | null;
   profilesRootDir: string;
   databasePath: string;
   openAgentCount: number;
@@ -92,6 +94,27 @@ export interface BrowserDownloadEvent {
   fileName: string;
   path: string | null;
   status: 'started' | 'completed' | 'failed';
+}
+
+export interface OpenAgentSessionPayload {
+  sessionInfo: BrowserSessionInfo;
+  navState: BrowserNavStateEvent;
+  lastError: BrowserErrorEvent | null;
+  activeAgentId: string | null;
+  openAgentIds: string[];
+}
+
+export interface WorkspaceSessionsSnapshot {
+  openAgentIds: string[];
+  activeAgentId: string | null;
+}
+
+export interface HostBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
 }
 
 export interface AgentStorageStats {
