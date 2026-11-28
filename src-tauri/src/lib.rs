@@ -69,16 +69,17 @@ pub fn run() {
                 .map_err(|e| format!("Failed to build main application window: {e}"))?;
 
             let main_webview = WebviewBuilder::new("main", WebviewUrl::App("index.html".into()))
-                .background_color(tauri::window::Color(10, 10, 13, 255))
-                .auto_resize();
+                .background_color(tauri::window::Color(10, 10, 13, 255));
 
-            main_window
+            let attached_main = main_window
                 .add_child(
                     main_webview,
                     LogicalPosition::new(0.0, 0.0),
                     LogicalSize::new(initial_w, initial_h),
                 )
                 .map_err(|e| format!("Failed to attach trusted main UI webview: {e}"))?;
+
+            browser_manager::init_linux_overlay_host(&attached_main)?;
 
             let app_handle = app.handle().clone();
             let win_clone = main_window.clone();

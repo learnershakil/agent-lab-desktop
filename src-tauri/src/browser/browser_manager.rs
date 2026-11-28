@@ -1,5 +1,5 @@
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use tauri::{
     webview::NewWindowResponse, AppHandle, Emitter, EventTarget, LogicalPosition, LogicalSize,
@@ -22,6 +22,138 @@ use crate::models::settings::AppSettings;
 use crate::security::domain_policy::build_effective_allowed_hosts;
 use crate::security::navigation_policy::{evaluate_navigation, NavigationVerdict};
 use crate::state::AppState;
+
+#[cfg(target_os = "linux")]
+mod linux_host {
+    use std::cell::RefCell;
+
+    use gtk::prelude::*;
+    use gtk::{Align, Overlay, Stack, StackTransitionType};
+
+    thread_local! {
+        // GTK widgets are main-thread-bound (`!Send`). Wrapping `main` inside `GtkOverlay`
+        // and nesting live agent WebViews inside one `GtkStack` overlay child prevents
+        // Wry's default vertical `GtkBox` from squishing `main`, eliminates `(0, 0)` Wayland
+        // bounds glitches, and makes switching instant with zero reload or flicker.
+        static AGENT_STACK: RefCell<Option<Stack>> = const { RefCell::new(None) };
+    }
+
+    pub fn init_overlay_with_main(main_wk: &webkit2gtk::WebView) {
+        let Some(parent) = main_wk
+            .parent()
+            .and_then(|p| p.dynamic_cast::<gtk::Container>().ok())
+        else {
+            return;
+        };
+
+        parent.remove(main_wk);
+
+        let overlay = Overlay::new();
+        main_wk.set_hexpand(true);
+        main_wk.set_vexpand(true);
+        overlay.add(main_wk);
+
+        let stack = Stack::new();
+        stack.set_transition_type(StackTransitionType::None);
+        stack.set_homogeneous(false);
+        stack.set_halign(Align::Start);
+        stack.set_valign(Align::Start);
+        stack.set_no_show_all(true);
+        stack.hide();
+
+        overlay.add_overlay(&stack);
+
+        if let Some(vbox) = parent.dynamic_cast_ref::<gtk::Box>() {
+            vbox.pack_start(&overlay, true, true, 0);
+        } else {
+            parent.add(&overlay);
+        }
+
+        main_wk.show();
+        overlay.show();
+
+        AGENT_STACK.with(|cell| {
+            *cell.borrow_mut() = Some(stack);
+        });
+    }
+
+    pub fn attach_agent_webview(wk_wv: &webkit2gtk::WebView, view_label: &str) {
+        AGENT_STACK.with(|cell| {
+            let Some(stack) = cell.borrow().as_ref().cloned() else {
+                return;
+            };
+            if let Some(parent) = wk_wv
+                .parent()
+                .and_then(|p| p.dynamic_cast::<gtk::Container>().ok())
+            {
+                parent.remove(wk_wv);
+            }
+            wk_wv.set_hexpand(true);
+            wk_wv.set_vexpand(true);
+            wk_wv.show();
+            stack.add_named(wk_wv, view_label);
+        });
+    }
+
+    pub fn remove_agent_webview(wk_wv: &webkit2gtk::WebView) {
+        AGENT_STACK.with(|cell| {
+            let Some(stack) = cell.borrow().as_ref().cloned() else {
+                return;
+            };
+            if wk_wv.parent().as_ref() == Some(stack.upcast_ref::<gtk::Widget>()) {
+                stack.remove(wk_wv);
+            }
+        });
+    }
+
+    pub fn set_active_stack_bounds(
+        view_label: Option<&str>,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        visible: bool,
+    ) {
+        AGENT_STACK.with(|cell| {
+            let Some(stack) = cell.borrow().as_ref().cloned() else {
+                return;
+            };
+            if !visible || w <= 2 || h <= 2 {
+                stack.hide();
+                return;
+            }
+            if let Some(label) = view_label {
+                stack.set_margin_start(x.max(0));
+                stack.set_margin_top(y.max(0));
+                stack.set_size_request(w.max(1), h.max(1));
+                stack.set_visible_child_name(label);
+                stack.show();
+            } else {
+                stack.hide();
+            }
+        });
+    }
+}
+
+/// Initializes the single-window Linux `GtkOverlay` + `GtkStack` container around `"main"`
+/// so child agent WebViews never share `GtkBox` vertical space with the UI shell.
+pub fn init_linux_overlay_host<R: Runtime>(main_webview: &Webview<R>) -> AppResult<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        main_webview
+            .with_webview(move |wv| {
+                linux_host::init_overlay_with_main(&wv.inner());
+                let _ = tx.send(());
+            })
+            .map_err(|e| AppError::Browser(format!("Failed to initialize overlay host: {e}")))?;
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = main_webview;
+    Ok(())
+}
 
 /// Opens an agent inside the single `main` window using an isolated child WebView,
 /// or activates an existing live WebView without reloading, resetting scroll/inputs,
@@ -178,6 +310,7 @@ pub async fn open_or_select_agent_view<R: Runtime>(
     let agent_id_nav = agent.id.clone();
     let app_nav = app.clone();
     let policy_nav = policy.clone();
+    let last_blocked_log = Arc::new(Mutex::new(Option::<(String, Instant)>::None));
 
     let agent_id_win = agent.id.clone();
     let app_win = app.clone();
@@ -201,21 +334,40 @@ pub async fn open_or_select_agent_view<R: Runtime>(
             {
                 NavigationVerdict::Allow => true,
                 NavigationVerdict::Block { host, reason } => {
-                    tracing::warn!(
-                        agent_id = %agent_id_nav,
-                        host = %host,
-                        "Blocked unapproved navigation"
-                    );
-                    let _ = app_nav.emit_to(
-                        EventTarget::webview("main"),
-                        "browser:blocked-url",
-                        BrowserBlockedUrlEvent {
-                            agent_id: agent_id_nav.clone(),
-                            url: url.to_string(),
-                            host,
-                            reason,
-                        },
-                    );
+                    let should_emit = {
+                        let mut guard = last_blocked_log.lock().ok();
+                        let now = Instant::now();
+                        match guard.as_deref_mut() {
+                            Some(Some((prev_host, prev_at)))
+                                if *prev_host == host
+                                    && now.duration_since(*prev_at) < Duration::from_secs(5) =>
+                            {
+                                false
+                            }
+                            Some(slot) => {
+                                *slot = Some((host.clone(), now));
+                                true
+                            }
+                            None => true,
+                        }
+                    };
+                    if should_emit {
+                        tracing::warn!(
+                            agent_id = %agent_id_nav,
+                            host = %host,
+                            "Blocked unapproved navigation"
+                        );
+                        let _ = app_nav.emit_to(
+                            EventTarget::webview("main"),
+                            "browser:blocked-url",
+                            BrowserBlockedUrlEvent {
+                                agent_id: agent_id_nav.clone(),
+                                url: url.to_string(),
+                                host,
+                                reason,
+                            },
+                        );
+                    }
                     false
                 }
             }
@@ -325,11 +477,6 @@ pub async fn open_or_select_agent_view<R: Runtime>(
         return Err(err);
     }
 
-    apply_webview_bounds(app, &content_webview, bounds);
-    if bounds.visible && bounds.width > 1.0 && bounds.height > 1.0 {
-        let _ = content_webview.set_focus();
-    }
-
     let snapshot = {
         let mut reg = state
             .windows
@@ -345,6 +492,11 @@ pub async fn open_or_select_agent_view<R: Runtime>(
         });
         reg.snapshot()
     };
+
+    apply_webview_bounds(app, &content_webview, bounds);
+    if bounds.visible && bounds.width > 2.0 && bounds.height > 2.0 {
+        let _ = content_webview.set_focus();
+    }
 
     emit_open_agents_to_main(app, snapshot.clone());
 
@@ -411,7 +563,12 @@ pub async fn exit_agent_view_and_wait<R: Runtime>(
     };
 
     if let Some(wv) = app.get_webview(&view_label) {
-        let _ = wv.hide();
+        #[cfg(target_os = "linux")]
+        {
+            let _ = wv.with_webview(|inner| {
+                linux_host::remove_agent_webview(&inner.inner());
+            });
+        }
         wv.close()
             .map_err(|e| AppError::Browser(format!("Failed to close agent WebView: {e}")))?;
     }
@@ -470,12 +627,19 @@ pub fn set_host_bounds<R: Runtime>(
     Ok(())
 }
 
-/// Reapplies main window and active child WebView geometry on native OS window resize.
+/// Reapplies active child WebView overlay bounds on native OS window resize.
+/// `"main"` itself stretches natively via `GtkOverlay` base child sizing on Linux.
 pub fn handle_main_window_resized<R: Runtime>(app: &AppHandle<R>, logical_w: f64, logical_h: f64) {
+    #[cfg(not(target_os = "linux"))]
     if let Some(main_wv) = app.get_webview("main") {
-        let _ = main_wv.set_position(LogicalPosition::new(0.0, 0.0));
-        let _ = main_wv.set_size(LogicalSize::new(logical_w.max(100.0), logical_h.max(100.0)));
+        let _ = main_wv.set_bounds(tauri::Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: LogicalSize::new(logical_w.max(100.0), logical_h.max(100.0)).into(),
+        });
     }
+    #[cfg(target_os = "linux")]
+    let _ = (logical_w, logical_h);
+
     let state = app.state::<AppState>();
     let target = state.windows.lock().ok().and_then(|reg| {
         let bounds = reg.host_bounds();
@@ -491,13 +655,16 @@ pub fn handle_main_window_resized<R: Runtime>(app: &AppHandle<R>, logical_w: f64
 }
 
 pub fn hide_agent_webview<R: Runtime>(view: &Webview<R>) {
-    let _ = view.hide();
     #[cfg(target_os = "linux")]
     {
-        use gtk::prelude::*;
-        let _ = view.with_webview(|wv| {
-            wv.inner().hide();
+        let app = view.app_handle();
+        let _ = app.run_on_main_thread(|| {
+            linux_host::set_active_stack_bounds(None, 0, 0, 0, 0, false);
         });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = view.hide();
     }
 }
 
@@ -528,28 +695,25 @@ pub fn apply_webview_bounds<R: Runtime>(app: &AppHandle<R>, view: &Webview<R>, b
         return;
     }
 
-    let _ = view.set_position(LogicalPosition::new(x, y));
-    let _ = view.set_size(LogicalSize::new(w, h));
-    let _ = view.show();
-
     #[cfg(target_os = "linux")]
     {
-        use gtk::prelude::*;
+        let label = view.label().to_string();
         let x_i = x.round() as i32;
         let y_i = y.round() as i32;
         let w_i = w.round().max(1.0) as i32;
         let h_i = h.round().max(1.0) as i32;
-
-        let _ = view.with_webview(move |wv| {
-            let wk_wv = wv.inner();
-            wk_wv.set_size_request(w_i, h_i);
-            if let Some(parent) = wk_wv.parent() {
-                if let Ok(fixed) = parent.downcast::<gtk::Fixed>() {
-                    fixed.move_(&wk_wv, x_i, y_i);
-                }
-            }
-            wk_wv.show();
+        let _ = app.run_on_main_thread(move || {
+            linux_host::set_active_stack_bounds(Some(&label), x_i, y_i, w_i, h_i, true);
         });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = view.set_bounds(tauri::Rect {
+            position: LogicalPosition::new(x, y).into(),
+            size: LogicalSize::new(w, h).into(),
+        });
+        let _ = view.show();
     }
 }
 
@@ -788,6 +952,7 @@ fn verify_and_attach_native_signals<R: Runtime>(
         let expected_dir = profile_dir.to_path_buf();
         let storage_key_owned = storage_key.to_string();
         let agent_id_owned = agent_id.to_string();
+        let view_label_owned = content_webview.label().to_string();
         let app_handle = app.clone();
 
         content_webview
@@ -802,6 +967,8 @@ fn verify_and_attach_native_signals<R: Runtime>(
                     let _ = tx.send(Err(err));
                     return;
                 }
+
+                linux_host::attach_agent_webview(&wk_wv, &view_label_owned);
 
                 // Configure WebKitSettings defensively:
                 // Only enable GStreamer HTML5 audio/media pipelines when `autoaudiosink`
@@ -891,11 +1058,11 @@ fn verify_and_attach_native_signals<R: Runtime>(
                     let app_e = app_handle.clone();
                     let agent_e = agent_id_owned.clone();
                     let err_lock = last_error_lock.clone();
-                    move |web: &webkit2gtk::WebView, evt: BrowserErrorEvent| {
+                    move |_web: &webkit2gtk::WebView, evt: BrowserErrorEvent| {
                         if let Ok(mut g) = err_lock.write() {
                             *g = Some(evt.clone());
                         }
-                        web.hide();
+                        linux_host::set_active_stack_bounds(None, 0, 0, 0, 0, false);
                         let _ = app_e.emit_to(EventTarget::webview("main"), "browser:error", evt);
                         tracing::warn!(agent_id = %agent_e, "Surfaced browser error state to UI");
                     }

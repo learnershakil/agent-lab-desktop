@@ -115,6 +115,7 @@ export const DashboardApp: React.FC = () => {
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
 
   const hostSlotRef = useRef<HTMLDivElement | null>(null);
+  const lastSentBoundsRef = useRef<string>('');
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -291,25 +292,29 @@ export const DashboardApp: React.FC = () => {
 
   const syncHostBounds = useCallback(() => {
     const el = hostSlotRef.current;
-    if (!el || !activeAgentId || anyModalOpen || activeError) {
-      browserSetHostBounds({ x: 0, y: 0, width: 0, height: 0, visible: false }).catch(() => {});
-      return;
-    }
+    const nextBounds =
+      !el || !activeAgentId || anyModalOpen || activeError
+        ? { x: 0, y: 0, width: 0, height: 0, visible: false }
+        : (() => {
+            const rect = el.getBoundingClientRect();
+            const flyoutShift = flyoutOpen ? Math.max(0, flyoutRightPx - rect.left) : 0;
+            const x = Math.round(rect.left + flyoutShift);
+            const y = Math.round(rect.top);
+            const width = Math.max(0, Math.round(rect.width - flyoutShift));
+            const height = Math.max(0, Math.round(rect.height));
+            return {
+              x,
+              y,
+              width,
+              height,
+              visible: width > 2 && height > 2,
+            };
+          })();
 
-    const rect = el.getBoundingClientRect();
-    const flyoutShift = flyoutOpen ? Math.max(0, flyoutRightPx - rect.left) : 0;
-    const x = Math.round(rect.left + flyoutShift);
-    const y = Math.round(rect.top);
-    const width = Math.max(0, Math.round(rect.width - flyoutShift));
-    const height = Math.max(0, Math.round(rect.height));
-
-    browserSetHostBounds({
-      x,
-      y,
-      width,
-      height,
-      visible: width > 2 && height > 2,
-    }).catch(() => {});
+    const key = `${nextBounds.x}:${nextBounds.y}:${nextBounds.width}:${nextBounds.height}:${nextBounds.visible}`;
+    if (lastSentBoundsRef.current === key) return;
+    lastSentBoundsRef.current = key;
+    browserSetHostBounds(nextBounds).catch(() => {});
   }, [activeAgentId, activeError, anyModalOpen, flyoutOpen, flyoutRightPx]);
 
   useEffect(() => {
