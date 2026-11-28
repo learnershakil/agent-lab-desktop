@@ -203,6 +203,26 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({
           </div>
         </div>
 
+        {blockedWarning && (
+          <div
+            className="blocked-pill"
+            title={blockedWarning.reason}
+            role="status"
+          >
+            <ShieldAlert size={13} />
+            <span className="mono">{blockedWarning.host}</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              style={{ padding: 2 }}
+              aria-label="Dismiss warning"
+              onClick={onDismissBlocked}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
+
         <button
           type="button"
           className="btn btn-ghost btn-icon"
@@ -241,24 +261,6 @@ export const BrowserChrome: React.FC<BrowserChromeProps> = ({
             onClick={() => onLoadDestination(session.pendingDestinationUrl!)}
           >
             Load New Destination
-          </button>
-        </div>
-      )}
-
-      {blockedWarning && (
-        <div className="browser-banner warning">
-          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <ShieldAlert size={15} />
-            {blockedWarning.reason}
-          </span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon"
-            style={{ padding: 2 }}
-            aria-label="Dismiss warning"
-            onClick={onDismissBlocked}
-          >
-            <X size={14} />
           </button>
         </div>
       )}

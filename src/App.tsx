@@ -220,7 +220,11 @@ export const DashboardApp: React.FC = () => {
       }),
       onBrowserBlockedUrl((evt) => {
         if (!active) return;
-        setBlockedByAgent((prev) => ({ ...prev, [evt.agentId]: evt }));
+        setBlockedByAgent((prev) => {
+          const existing = prev[evt.agentId];
+          if (existing && existing.host === evt.host) return prev;
+          return { ...prev, [evt.agentId]: evt };
+        });
       }),
       onBrowserDownload((evt) => {
         if (!active) return;

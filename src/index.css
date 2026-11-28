@@ -1218,6 +1218,26 @@ textarea:focus-visible {
   transition: width 120ms linear;
 }
 
+.blocked-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+  font-size: 11px;
+  max-width: 240px;
+  flex-shrink: 0;
+}
+
+.blocked-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .browser-banner {
   padding: 8px 14px;
   display: flex;
