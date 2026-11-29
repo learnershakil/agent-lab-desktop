@@ -987,6 +987,36 @@ fn verify_and_attach_native_signals<R: Runtime>(
                     settings.set_enable_developer_extras(true);
                 }
 
+                // When GStreamer media is disabled (`!media_supported`), WebKitGTK creates
+                // `<video>`/`<audio>` elements without `play`/`pause`/`load` methods,
+                // causing apps like `muse.ai` to throw `TypeError: e.pause is not a function`
+                // on unmount/transition. Polyfill safe no-ops on the element prototype so
+                // page scripts never crash.
+                if !media_supported {
+                    if let Some(ucm) = WebViewExt::user_content_manager(&wk_wv) {
+                        let stub = webkit2gtk::UserScript::new(
+                            r#"
+                            (function() {
+                              var v = document.createElement('video');
+                              if (typeof v.pause !== 'function') {
+                                var proto = Object.getPrototypeOf(v);
+                                if (proto) {
+                                  if (typeof proto.pause !== 'function') proto.pause = function() {};
+                                  if (typeof proto.play !== 'function') proto.play = function() { return Promise.resolve(); };
+                                  if (typeof proto.load !== 'function') proto.load = function() {};
+                                }
+                              }
+                            })();
+                            "#,
+                            webkit2gtk::UserContentInjectedFrames::AllFrames,
+                            webkit2gtk::UserScriptInjectionTime::Start,
+                            &[],
+                            &[],
+                        );
+                        webkit2gtk::UserContentManagerExt::add_script(&ucm, &stub);
+                    }
+                }
+
                 // Loading progress signal (0.0..1.0)
                 let app_prog = app_handle.clone();
                 let agent_prog = agent_id_owned.clone();
